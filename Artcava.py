@@ -75,7 +75,7 @@ from PIL import Image
 RATE = 44100
 FFT_SIZE = 2048
 N_FFT = 4096
-FPS = 60
+FPS = 120
 FREQ_LO, FREQ_HI = 40, 12000
 BAR_W, GAP = 2, 1
 ATTACK_TIME = 0.028
@@ -129,10 +129,13 @@ COLOR_PRESETS = {
     "White": [(130, 145, 165), (210, 220, 235), (255, 255, 255)],
     # Soft periwinkle, lavender, blush pink, and misty aqua.
     "Dreamy": [(120, 105, 220), (175, 150, 245), (245, 175, 220), (145, 210, 235)],
+    # Seasonal holiday palettes.
+    "Halloween": [(255, 117, 24), (20, 12, 28), (120, 55, 170), (255, 170, 55)],
+    "Christmas": [(190, 25, 45), (20, 125, 65), (245, 245, 235), (205, 165, 75)],
+    "Valentine's Day": [(225, 25, 85), (255, 90, 150), (255, 175, 205), (145, 15, 65)],
 }
 
 DEFAULTS = {
-    "fps": FPS,
     "color_mode": "Album art",
     "visualization": "Bars",
     "bar_width": BAR_W,
@@ -153,6 +156,7 @@ DEFAULTS = {
     # How the synced lyrics are animated and styled.
     "lyric_animation": "Lively",
     "lyric_font": "Normal",
+    "custom_color_themes": {},
     # Audio DSP (Settings > Audio). Off by default so existing users are
     # not surprised by routing changes after updating. Values persist in
     # settings.json; missing keys (old settings files) get these defaults.
@@ -181,10 +185,10 @@ DEFAULT_DECORATIONS = [
 
 SETTINGS = dict(DEFAULTS)
 SETTINGS["audio_presets"] = {}
+SETTINGS["custom_color_themes"] = {}
 SETTINGS["decorations"] = [dict(item) for item in DEFAULT_DECORATIONS]
 
 LIMITS = [
-    ("fps", 1, 120, int),
     ("bar_width", 1, 4, int),
     ("gap", 0, 4, int),
     ("sensitivity", 0.5, 2.5, float),
@@ -330,7 +334,34 @@ def load_settings():
     for key in DEFAULTS:
         SETTINGS[key] = saved.get(key, DEFAULTS[key])
 
-    if not isinstance(SETTINGS["color_mode"], str) or SETTINGS["color_mode"] not in COLOR_PRESETS:
+    # Validate custom palettes independently of audio presets.
+    raw_custom = saved.get("custom_color_themes", {})
+    custom = {}
+    if isinstance(raw_custom, dict):
+        reserved = {name.casefold() for name in COLOR_PRESETS}
+        for raw_name, raw_colors in raw_custom.items():
+            if not isinstance(raw_name, str):
+                continue
+            name = raw_name.strip()[:40]
+            if not name or name.casefold() in reserved or name.casefold() in {n.casefold() for n in custom}:
+                continue
+            if not isinstance(raw_colors, list) or not 2 <= len(raw_colors) <= 8:
+                continue
+            palette = []
+            valid = True
+            for color in raw_colors:
+                if not isinstance(color, (list, tuple)) or len(color) != 3:
+                    valid = False
+                    break
+                if any(type(channel) is not int or not 0 <= channel <= 255 for channel in color):
+                    valid = False
+                    break
+                palette.append(list(color))
+            if valid:
+                custom[name] = palette
+    SETTINGS["custom_color_themes"] = custom
+    if (not isinstance(SETTINGS["color_mode"], str) or
+            (SETTINGS["color_mode"] not in COLOR_PRESETS and SETTINGS["color_mode"] not in custom)):
         SETTINGS["color_mode"] = DEFAULTS["color_mode"]
 
     # Older settings files, including files with removed experimental modes,
@@ -418,8 +449,148 @@ def save_settings():
 
 
 def active_palette(album_palette):
-    preset = COLOR_PRESETS[SETTINGS["color_mode"]]
+    """Return the selected built-in, custom, or live album-art palette."""
+    mode = SETTINGS.get("color_mode", DEFAULTS["color_mode"])
+    custom = SETTINGS.get("custom_color_themes", {})
+    if mode in custom:
+        return [tuple(color) for color in custom[mode]]
+    preset = COLOR_PRESETS.get(mode)
     return album_palette if preset is None else preset
+
+
+def color_theme_names():
+    """Built-in themes followed by the user's saved custom themes."""
+    return list(COLOR_PRESETS) + list(SETTINGS.get("custom_color_themes", {}))
+
+
+def palette_preview(colors):
+    """Render small true-color swatches for a palette in the terminal."""
+    return " ".join(f"\x1b[48;2;{r};{g};{b}m   \x1b[0m" for r, g, b in colors)
+
+
+def prompt_text(prompt, max_length=40):
+    """Read a normal echoed line while temporarily restoring canonical terminal input."""
+    fd = sys.stdin.fileno()
+    try:
+        previous = termios.tcgetattr(fd)
+        canonical = list(previous)
+        canonical[3] |= termios.ICANON | termios.ECHO
+        termios.tcsetattr(fd, termios.TCSADRAIN, canonical)
+        try:
+            value = input(prompt)
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, previous)
+    except (termios.error, OSError, EOFError):
+        return ""
+    return value.strip()[:max_length]
+
+
+def custom_color_theme_menu(art_watcher=None):
+    """Save, select, rename, and delete custom palettes."""
+    selected = 0
+    message = ""
+
+    def live_palette():
+        album = art_watcher.palette if art_watcher is not None else DEFAULT_PALETTE
+        return [tuple(int(channel) for channel in color) for color in active_palette(album)]
+
+    while True:
+        names = list(SETTINGS.get("custom_color_themes", {}))
+        rows = ["Save current visualizer colors"] + names + ["Back"]
+        selected = max(0, min(selected, len(rows) - 1))
+        preview = palette_preview(live_palette())
+        out = [
+            "\x1b[2J\x1b[H\x1b[1;36m A R T C A V A / CUSTOM COLOR THEMES\x1b[0m\n\n",
+            " Colors currently used by the visualizer: " + preview + "\n\n",
+        ]
+        if not names:
+            out.append(" No custom themes saved yet.\n\n")
+        for index, label in enumerate(rows):
+            value = "Save palette" if index == 0 else ("Back" if index == len(rows) - 1 else "Saved theme")
+            marker = "\x1b[1;36m ❯ " if index == selected else "   "
+            end = "\x1b[0m" if index == selected else ""
+            out.append(f"{marker}{label:<34} {value:>14}{end}\n")
+            if 0 < index < len(rows) - 1:
+                out.append("     " + palette_preview(SETTINGS["custom_color_themes"].get(label, [])) + "\n")
+        if message:
+            out.append("\n " + message + "\n")
+        out.append("\n Enter select/save   R rename highlighted   D delete highlighted   Esc back\n")
+        sys.stdout.write("".join(out))
+        sys.stdout.flush()
+
+        for key in read_keys():
+            if key in UP:
+                selected = (selected - 1) % len(rows)
+                message = ""
+            elif key in DOWN:
+                selected = (selected + 1) % len(rows)
+                message = ""
+            elif key in ("\x1b", "q", "Q"):
+                save_settings()
+                return
+            elif selected == 0 and key in ("\r", "\n", "s", "S"):
+                palette = live_palette()
+                name = prompt_text("Name this color theme: ", 40)
+                if not name:
+                    message = "Theme name was empty or input was cancelled."
+                    continue
+                reserved = {item.casefold() for item in COLOR_PRESETS}
+                existing = {item.casefold(): item for item in SETTINGS["custom_color_themes"]}
+                if name.casefold() in reserved:
+                    message = "That name is already used by a built-in theme."
+                    continue
+                old_name = existing.get(name.casefold())
+                if old_name and old_name != name:
+                    SETTINGS["custom_color_themes"].pop(old_name, None)
+                SETTINGS["custom_color_themes"][name] = [list(color) for color in palette]
+                SETTINGS["color_mode"] = name
+                save_settings()
+                names = list(SETTINGS["custom_color_themes"])
+                selected = names.index(name) + 1
+                message = f'Saved and selected "{name}".'
+                break
+            elif 0 < selected < len(rows) - 1 and key in ("\r", "\n"):
+                name = names[selected - 1]
+                SETTINGS["color_mode"] = name
+                save_settings()
+                message = f'Selected "{name}".'
+                break
+            elif 0 < selected < len(rows) - 1 and key in ("r", "R"):
+                old_name = names[selected - 1]
+                new_name = prompt_text(f'Rename "{old_name}" to: ', 40)
+                if not new_name:
+                    message = "Theme name was empty or input was cancelled."
+                    continue
+                reserved = {item.casefold() for item in COLOR_PRESETS}
+                if new_name.casefold() in reserved:
+                    message = "That name is already used by a built-in theme."
+                    continue
+                if new_name.casefold() != old_name.casefold() and any(item.casefold() == new_name.casefold() for item in names):
+                    message = "A custom theme with that name already exists."
+                    continue
+                SETTINGS["custom_color_themes"][new_name] = SETTINGS["custom_color_themes"].pop(old_name)
+                if SETTINGS["color_mode"] == old_name:
+                    SETTINGS["color_mode"] = new_name
+                save_settings()
+                selected = names.index(old_name) + 1
+                message = f'Renamed to "{new_name}".'
+                break
+            elif 0 < selected < len(rows) - 1 and key in ("d", "D"):
+                name = names[selected - 1]
+                confirmation = prompt_text(f'Type DELETE to remove "{name}": ', 10)
+                if confirmation == "DELETE":
+                    SETTINGS["custom_color_themes"].pop(name, None)
+                    if SETTINGS["color_mode"] == name:
+                        SETTINGS["color_mode"] = DEFAULTS["color_mode"]
+                    save_settings()
+                    selected = max(0, selected - 1)
+                    message = f'Deleted "{name}".'
+                else:
+                    message = "Deletion cancelled."
+                break
+            elif selected == len(rows) - 1 and key in ("\r", "\n"):
+                save_settings()
+                return
 
 
 
@@ -1021,10 +1192,11 @@ _TEXT, _BRIGHT, _MUTED, _GREEN, _TRACK = (200, 205, 218), (236, 239, 248), (112,
 
 # Rows are grouped into sections; each entry is the index of the first row in that section.
 # Audio rows live only here in Settings; the main visualizer screen is unchanged.
-SETTINGS_SECTIONS = {0: "LOOK", 7: "LYRICS & TITLE", 12: "WINDOW", 13: "AUDIO",
-                     24: "WATER REFLECTION", 28: "DECORATIONS", 33: "UPDATES"}
+SETTINGS_SECTIONS = {0: "LOOK", 8: "LYRICS & TITLE", 13: "WINDOW", 14: "AUDIO",
+                     25: "WATER REFLECTION", 29: "DECORATIONS", 34: "UPDATES"}
 SETTINGS_HELP = [
-    "Bar colors. 'Album art' follows the cover; the others are fixed palettes.",           # 0  Color theme
+    "Bar colors. 'Album art' follows the cover; the others are fixed palettes, plus your own.",
+    "Save the current colors as your own theme, then rename or delete saved themes.",
     "Bars rise from the bottom. Mirror grows outward from the middle.",                    # 1  Visualization
     "How many columns wide each bar is.",                                                  # 2  Bar width
     "Empty columns between the bars.",                                                     # 3  Bar spacing
@@ -1107,13 +1279,20 @@ def _slider(fraction, cells, accent):
             + _fg(_TRACK) + "─" * (cells - 1 - pos))
 
 
-def settings_widget(i, accent, palette):
+def settings_widget(i, accent, palette, compact=False):
     """The value column for settings row i, as colored text (foreground colors only)."""
     s = SETTINGS
+    # The newer color-theme manager is row 1. The remaining implementation
+    # uses the earlier audio-settings indices after removing that one row.
+    if i == 1:
+        count = len(s.get("custom_color_themes", {}))
+        return f"{_fg(_BRIGHT)}{f'Manage ({count})' if count else 'Manage'} {_fg(_MUTED)}▸"
+    if i > 1:
+        i -= 1
 
     # The preset was inserted at row 14; preserve all legacy row mappings.
     if i == 14:
-        return f"{_fg(_MUTED)}◂ {_fg(_BRIGHT)}{preset_label()} {_fg(_MUTED)}▸"
+        return f"{_fg(_MUTED)}◂ {_fg(_BRIGHT)}{fit(preset_label(), 12 if compact else 24)} {_fg(_MUTED)}▸"
     if i > 14:
         i -= 1
 
@@ -1124,14 +1303,23 @@ def settings_widget(i, accent, palette):
         return f"{_fg(_GREEN)}● On " if on else f"{_fg(_MUTED)}○ Off"
 
     def meter(value, lo, hi, text, width=6):
+        if compact:
+            return f"{_fg(_BRIGHT)}{text}"
         return f"{_slider((value - lo) / (hi - lo), 8, accent)} {_fg(_BRIGHT)}{text:>{width}}"
 
     if i == 0:
         mode = s["color_mode"]
-        album = palette if palette is not None and len(palette) else DEFAULT_PALETTE
-        colors = album if COLOR_PRESETS[mode] is None else COLOR_PRESETS[mode]
+        custom = s.get("custom_color_themes", {})
+        if mode in custom:
+            colors = custom[mode]
+        elif COLOR_PRESETS.get(mode) is None:
+            colors = palette if palette is not None and len(palette) else DEFAULT_PALETTE
+        else:
+            colors = COLOR_PRESETS[mode]
+        if compact:
+            return choice(fit(mode, 12))
         swatch = "".join(_fg(tuple(int(v) for v in c)) + "██" for c in colors[:4])
-        return f"{_fg(_MUTED)}◂ {swatch} {_fg(_BRIGHT)}{mode} {_fg(_MUTED)}▸"
+        return f"{_fg(_MUTED)}◂ {swatch} {_fg(_BRIGHT)}{fit(mode, 16)} {_fg(_MUTED)}▸"
     if i == 1:
         return choice(s["visualization"])
     if i == 2:
@@ -1229,7 +1417,7 @@ def settings_screen(rows, selected, message, update_prompt, accent, palette, col
             fill = "─" * max(0, inner - 3 - len(value))
             out.append(boxed(f" \x1b[1m{_fg(accent)}{value}\x1b[22m {edge}{fill}"))
             continue
-        widget = settings_widget(value, accent, palette)
+        widget = settings_widget(value, accent, palette, compact=inner < 50)
         label_w = max(3, inner - 5 - _vis_len(widget))
         label = fit(rows[value], label_w)
         label += " " * (label_w - text_width(label))
@@ -1354,10 +1542,11 @@ def audio_presets_menu():
                 else:
                     return "Audio preset settings closed."
 
-def settings_menu(update_checker=None, update_ui_state=None, decoration_renderer=None, accent=None, palette=None, audio_dsp=None):
+def settings_menu(update_checker=None, update_ui_state=None, decoration_renderer=None,
+                  art_watcher=None, accent=None, audio_dsp=None):
     """Display and edit Artcava's settings, including five decoration slots."""
     rows = [
-        "Color theme", "Visualization", "Bar width", "Bar spacing",
+        "Color theme", "Custom color themes", "Visualization", "Bar width", "Bar spacing",
         "Sensitivity", "Bar smoothing", "Beat flash", "Lyrics",
         "Lyrics timing", "Lyric animation", "Lyric font", "Song title", "Opacity",
         "Audio processing", "Audio presets", "Master volume", "Bass boost", "Midrange", "Treble",
@@ -1367,14 +1556,17 @@ def settings_menu(update_checker=None, update_ui_state=None, decoration_renderer
         "Decoration slot 4", "Decoration slot 5", "Check for updates",
     ]
     selected = 0
-    color_names = list(COLOR_PRESETS)
     update_prompt = False
 
     def change(direction):
-        if selected == 14:
+        if selected == 1:
+            return "Press Enter to manage custom color themes."
+        audio_index = selected if selected < 1 else selected - 1
+        if audio_index == 14:
             return f"Applied preset: {cycle_audio_preset(direction)}"
-        row = selected if selected < 14 else selected - 1
+        row = audio_index if audio_index < 14 else audio_index - 1
         if row == 0:
+            color_names = color_theme_names()
             idx = color_names.index(SETTINGS["color_mode"])
             SETTINGS["color_mode"] = color_names[(idx + direction) % len(color_names)]
         elif row == 1:
@@ -1450,7 +1642,8 @@ def settings_menu(update_checker=None, update_ui_state=None, decoration_renderer
     message = ""
     while True:
         cols, lines = shutil.get_terminal_size()
-        sys.stdout.write(settings_screen(rows, selected, message, update_prompt, accent, palette, cols, lines))
+        album = getattr(art_watcher, "palette", None)
+        sys.stdout.write(settings_screen(rows, selected, message, update_prompt, accent, album, cols, lines))
         sys.stdout.flush()
 
         for key in read_keys():
@@ -1473,14 +1666,17 @@ def settings_menu(update_checker=None, update_ui_state=None, decoration_renderer
             elif key in DOWN:
                 selected = (selected + 1) % len(rows)
                 message = ""
-            elif selected == 14 and key in ("\r", "\n"):
+            elif selected == 1 and key in ("\r", "\n"):
+                custom_color_theme_menu(art_watcher)
+                message = "Custom color themes closed."
+            elif selected == 15 and key in ("\r", "\n"):
                 message = audio_presets_menu()
-            elif 28 <= selected <= 32 and key in ("\r", "\n"):
+            elif 29 <= selected <= 33 and key in ("\r", "\n"):
                 if decoration_renderer is None:
                     message = "Decoration renderer is unavailable."
                 else:
-                    decoration_menu(selected - 28, decoration_renderer)
-                    message = f"Decoration slot {selected - 27} settings closed."
+                    decoration_menu(selected - 29, decoration_renderer)
+                    message = f"Decoration slot {selected - 28} settings closed."
             elif selected == len(rows) - 1 and key in ("\r", "\n"):
                 if update_checker is None:
                     message = "Update checker is unavailable."
@@ -3218,8 +3414,8 @@ def main():
                     continue
                 if key in ("s", "S"):
                     seekbar.cancel(lyrics)
-                    settings_menu(update_checker, update_ui_state, decoration_renderer,
-                                  accent=accent, palette=watcher.palette, audio_dsp=audio_dsp)
+                    settings_menu(update_checker, update_ui_state, decoration_renderer, watcher,
+                                  accent=accent, audio_dsp=audio_dsp)
                     # DSP may have been toggled in Settings: re-tap the correct
                     # monitor so the visualizer follows processed/unprocessed audio.
                     expected = audio_dsp.expected_monitor()
@@ -3333,7 +3529,7 @@ def main():
             decoration_renderer.draw(cols, lines)
             sys.stdout.flush()
 
-            next_t += 1 / SETTINGS["fps"]
+            next_t += 1 / FPS
             spare = next_t - time.perf_counter()
             if spare > 0:
                 time.sleep(spare)
