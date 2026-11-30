@@ -2,7 +2,7 @@
 
 Artcava is a Linux terminal-based music experience built with Python. It combines real-time audio visualization, synchronized lyrics, audio controls, customizable themes, and interactive decorations into one terminal application.
 
-Designed to run inside the Kitty terminal, Artcava turns your terminal into a customizable music player experience.
+Designed to run inside the Kitty terminal, Artcava turns your terminal into a customizable music experience.
 
 ---
 
@@ -13,7 +13,7 @@ Designed to run inside the Kitty terminal, Artcava turns your terminal into a cu
 - **Album Artwork Colors** — Automatically generates visualizer colors from album artwork.
 - **Custom Color Themes** — Choose existing color presets or create and manage your own palettes.
 - **Synchronized Lyrics** — Retrieves timed lyrics through LRCLIB.
-- **Animated Lyrics** — Choose between different lyric animations, including Fade, Slide, Karaoke, and Lively.
+- **Animated Lyrics** — Choose between Fade, Slide, Karaoke, and Lively animations.
 - **Lyric Font Styles** — Customize how lyrics appear on screen.
 - **Audio Controls** — Adjust master volume, bass boost, midrange, treble, and individual EQ bands.
 - **Interactive Progress Bar** — Click or drag to seek through a song.
@@ -148,7 +148,63 @@ Artcava should now launch.
 
 ---
 
-## 12. Updating Artcava
+## 12. Kitty Transparency Setup
+
+Artcava supports terminal transparency through Kitty's background opacity setting.
+
+### 1. Create the Kitty Configuration Directory
+
+```bash
+mkdir -p ~/.config/kitty
+```
+
+### 2. Open the Kitty Configuration File
+
+```bash
+nano ~/.config/kitty/kitty.conf
+```
+
+### 3. Enable Transparency
+
+Add the following line:
+
+```conf
+background_opacity 0.85
+```
+
+You can adjust the value depending on how transparent you want your terminal:
+
+| Opacity | Appearance |
+|---|---|
+| `1.0` | Fully opaque |
+| `0.9` | Slightly transparent |
+| `0.85` | Recommended starting point |
+| `0.7` | More transparent |
+| `0.5` | Very transparent |
+
+### 4. Save Your Configuration
+
+If you're using Nano:
+
+1. Press `CTRL + O` to save.
+2. Press `ENTER` to confirm.
+3. Press `CTRL + X` to exit.
+
+### 5. Restart or Reload Kitty
+
+Close and reopen Kitty for the setting to take effect.
+
+Alternatively, reload Kitty's configuration with:
+
+```text
+CTRL + SHIFT + F5
+```
+
+**Note:** Transparency depends on your desktop environment and compositor. Background blur requires separate compositor support.
+
+---
+
+## 13. Updating Artcava
 
 If you installed Artcava using Git, open its directory and run:
 
@@ -158,11 +214,11 @@ git pull
 
 This downloads the latest changes from the repository.
 
-If you made local changes to the project, make sure to save or back them up before updating.
+If you made local changes to the project, save or back them up before updating.
 
 ---
 
-## 13. Creating an Application Menu Launcher
+## 14. Creating an Application Menu Launcher
 
 To launch Artcava from your desktop application menu, create a desktop entry:
 
@@ -191,7 +247,7 @@ Save and exit. Artcava should now appear in your desktop application menu.
 
 ---
 
-## 14. Troubleshooting
+## 15. Troubleshooting
 
 ### Kitty is not installed
 
@@ -204,7 +260,6 @@ Make sure NumPy and Pillow are installed.
 ### Album artwork is not appearing
 
 Make sure:
-
 - `playerctl` is installed.
 - Your music player supports MPRIS.
 - Your music player is currently playing something.
@@ -221,18 +276,10 @@ Make sure the currently playing song has matching synchronized lyrics available 
 
 Make sure you are running Artcava inside Kitty and that Kitty graphics support is working.
 
----
+### Transparency is not working
 
-## 15. Compatibility
-
-Artcava is designed for Linux distributions that provide its required dependencies.
-
-Package names and installation commands may differ between distributions. Not every distribution or desktop environment has been individually tested.
-
-For issues, please open a GitHub issue and include your Linux distribution, relevant error messages, and steps to reproduce the problem.
+Make sure `background_opacity` is configured in `~/.config/kitty/kitty.conf` and that your desktop environment supports transparency.
 
 ---
 
-## License
-
-Artcava is open source and distributed under the MIT License.
+## 
