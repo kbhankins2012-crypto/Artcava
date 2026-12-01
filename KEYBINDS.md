@@ -19,7 +19,7 @@ You can also use the clickable playback controls in the **top-right corner** of 
 | On-screen control | Action |
 |:---:|---|
 | `[<<]` | Previous track |
-| `[⏸ ]` | Pause / resume playback |
+| `[⏸]` | Pause / resume playback |
 | `[>>]` | Next track |
 
 ---
