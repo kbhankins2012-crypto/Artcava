@@ -3304,10 +3304,9 @@ BOOT_DURATION = 1.65
 def boot_screen_frame(cols, lines, elapsed):
     """Draw one Game Boy-inspired logo frame, adapting to small terminals."""
     cols, lines = max(1, cols), max(1, lines)
-    # A single soft brightness pulse as the logo lands, rather than strobing.
-    flash = max(0.0, 1.0 - abs(elapsed - 0.93) / 0.16)
-    background = _mix((166, 193, 124), (207, 226, 172), flash * 0.65)
-    ink = _mix((31, 61, 42), (67, 99, 53), flash * 0.25)
+    # The boot screen stays black with a bright white logo throughout.
+    background = (0, 0, 0)
+    ink = (255, 255, 255)
     backdrop = _bg(background)
     draw = [backdrop, "\x1b[2J", _fg(ink, True)]
 
