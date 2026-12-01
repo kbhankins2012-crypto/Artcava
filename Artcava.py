@@ -3288,6 +3288,120 @@ def status_line(watcher):
     return f"{sw}\x1b[0m {str(watcher.last_url)[-60:]}"
 
 
+# ------------------------------------------------------------- boot screen --
+# A tiny original pixel alphabet and synthesized chime keep the intro
+# self-contained: no font, image or audio files, or new dependencies needed.
+BOOT_GLYPHS = {
+    "A": (" 111 ", "1   1", "11111", "1   1", "1   1"),
+    "R": ("1111 ", "1   1", "1111 ", "1  1 ", "1   1"),
+    "T": ("11111", "  1  ", "  1  ", "  1  ", "  1  "),
+    "C": (" 1111", "1    ", "1    ", "1    ", " 1111"),
+    "V": ("1   1", "1   1", "1   1", " 1 1 ", "  1  "),
+}
+BOOT_DURATION = 1.65
+
+
+def boot_screen_frame(cols, lines, elapsed):
+    """Draw one Game Boy-inspired logo frame, adapting to small terminals."""
+    cols, lines = max(1, cols), max(1, lines)
+    # A single soft brightness pulse as the logo lands, rather than strobing.
+    flash = max(0.0, 1.0 - abs(elapsed - 0.93) / 0.16)
+    background = _mix((166, 193, 124), (207, 226, 172), flash * 0.65)
+    ink = _mix((31, 61, 42), (67, 99, 53), flash * 0.25)
+    backdrop = _bg(background)
+    draw = [backdrop, "\x1b[2J", _fg(ink, True)]
+
+    def place(row, text):
+        # Reserve the rightmost cell to avoid accidental terminal auto-wrap.
+        available = max(0, cols - 1)
+        if not 1 <= row <= lines or not available:
+            return
+        text = text[:available]
+        col = max(1, (cols - len(text)) // 2 + 1)
+        draw.append(f"\x1b[{row};{col}H{text}")
+
+    # Wide terminals get double-width pixels; compact windows get one cell.
+    scale = 2 if cols >= 84 else 1
+    width = 41 * scale
+    if cols >= width + 1 and lines >= 8:
+        logo = [
+            (" ".join(BOOT_GLYPHS[letter][row] for letter in "ARTCAVA")
+             .replace("1", "█"))
+            for row in range(5)
+        ]
+        if scale == 2:
+            logo = ["".join(ch * 2 for ch in line) for line in logo]
+        destination = max(1, (lines - 7) // 2 + 1)
+        travel = max(0.0, min(1.0, elapsed / 0.83))
+        eased = 1.0 - (1.0 - travel) ** 3
+        top = destination - int(round((1.0 - eased) * (destination + 5)))
+        for index, line in enumerate(logo):
+            place(top + index, line)
+        if elapsed >= 0.72:
+            place(destination + 6, "▂ ▄ ▆ █  A R T C A V A  █ ▆ ▄ ▂")
+    else:
+        # A readable fallback rather than a clipped pixel logo on tiny windows.
+        place(max(1, lines // 2), "A R T C A V A" if cols >= 14 else "ARTCAVA")
+    draw.append("\x1b[0m")
+    return "".join(draw)
+
+
+BOOT_SOUND_RATE = 44100
+BOOT_SOUND_AT = 0.80
+
+
+def synthesize_boot_chime():
+    """Create an original two-note 8-bit-style chime as raw mono 16-bit PCM."""
+    notes = []
+    for frequency, seconds in ((1046.50, 0.13), (1567.98, 0.30)):
+        samples = int(BOOT_SOUND_RATE * seconds)
+        t = np.arange(samples, dtype=np.float64) / BOOT_SOUND_RATE
+        # A soft pulse-wave tone with a rounded edge and a short decay. Fades
+        # at both ends prevent clicks; 9% peak leaves comfortable headroom.
+        phase = 2.0 * np.pi * frequency * t
+        tone = (np.sin(phase) + np.sin(3 * phase) / 3 + np.sin(5 * phase) / 5) / 1.54
+        attack = np.minimum(1.0, t / 0.008)
+        release = np.minimum(1.0, (seconds - t) / 0.055)
+        envelope = attack * release * np.exp(-t * 3.2)
+        notes.append(0.09 * tone * envelope)
+    samples = np.concatenate(notes)
+    return (np.clip(samples, -1.0, 1.0) * 32767).astype('<i2').tobytes()
+
+
+def play_boot_chime():
+    """Play generated samples asynchronously; a sound failure never blocks startup."""
+    def play():
+        try:
+            subprocess.run(
+                ["paplay", "--raw", "--format=s16le", f"--rate={BOOT_SOUND_RATE}", "--channels=1"],
+                input=synthesize_boot_chime(), stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, timeout=4, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    threading.Thread(target=play, daemon=True, name="Artcava boot chime").start()
+
+
+def play_boot_screen():
+    """Play once per interactive launch, inside the main terminal cleanup guard."""
+    started = time.monotonic()
+    sound_started = False
+    while True:
+        elapsed = time.monotonic() - started
+        if not sound_started and elapsed >= BOOT_SOUND_AT:
+            sound_started = True
+            play_boot_chime()
+        if elapsed >= BOOT_DURATION:
+            break
+        cols, lines = shutil.get_terminal_size()
+        sys.stdout.write(boot_screen_frame(cols, lines, elapsed))
+        sys.stdout.flush()
+        time.sleep(min(1 / 30, max(0.0, BOOT_DURATION - elapsed)))
+    # Reset colors and erase the intro before the first visualizer frame.
+    sys.stdout.write("\x1b[0m\x1b[2J\x1b[H")
+    sys.stdout.flush()
+
+
 # ------------------------------------------------------------------- main --
 def main():
     # DSP worker mode: stdin/stdout PCM, no terminal required. Checked before
@@ -3363,6 +3477,9 @@ def main():
     sys.stdout.flush()
 
     try:
+        play_boot_screen()
+        # Startup animation time is not a visualizer frame interval.
+        next_t = last = time.perf_counter()
         while not quit_requested:
             now = time.perf_counter()
             dt = min(0.05, max(1e-3, now - last))
