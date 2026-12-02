@@ -3514,6 +3514,19 @@ def _flying_raster(text, width, height, desired_size):
     return None
 
 
+@functools.lru_cache(maxsize=256)
+def _flying_scaled_raster(text, width, height, max_size, phase):
+    """Grow a single stable layout, so words never jump between lines."""
+    base = _flying_raster(text, width, height, max_size)
+    if base is None:
+        return None
+    factor = .58 + .42 * max(0, min(64, phase)) / 64
+    out_width = max(1, round(base.shape[1] * factor))
+    out_height = max(1, round(base.shape[0] * factor))
+    resampling = getattr(Image, 'Resampling', Image).LANCZOS
+    return np.asarray(Image.fromarray(base).resize((out_width, out_height), resampling), dtype=np.uint8)
+
+
 def render_flying_lyrics(watcher, cols, rows, accent, native_graphics=False):
     """Perspective-like lyric approach using the song clock, not wall time."""
     cols, rows = max(1, int(cols)), max(1, int(rows))
@@ -3541,33 +3554,21 @@ def render_flying_lyrics(watcher, cols, rows, accent, native_graphics=False):
     index = bisect.bisect_right(times, pos) - 1
     height = rows * 2
 
-    next_index = index + 1
     current = texts[index] if 0 <= index < len(texts) else ''
-    upcoming = texts[next_index] if 0 <= next_index < min(len(times), len(texts)) else ''
-    # Keep a crisp terminal-font preview, including upcoming words, at every
-    # scale. This also gives tiny terminals a legible fallback.
-    preview_rows = min(2, rows) if rows >= 4 else 0
-    previews = []
-    for label, text in (("NOW  ", current), ("NEXT ", upcoming))[:preview_rows]:
-        clean = ''.join(ch for ch in text if ch.isprintable())
-        shown = fit(label + clean, max(1, width - 2)) if clean else ''
-        pad = max(0, (width - text_width(shown)) // 2)
-        previews.append(' ' * pad + _fg(tuple(int(c) for c in accent)) + shown + '\x1b[0m\x1b[K')
 
     # The current line grows and moves down with the playback clock. Render
     # at each size from scalable outlines rather than stretching a bitmap.
     if not native_graphics and current.strip() and 0 <= index < len(times):
         end = times[index + 1] if index + 1 < len(times) else times[index] + 5.0
         progress = max(0.0, min(1.0, (pos - times[index]) / max(.2, end - times[index])))
-        available_height = max(1, height - preview_rows * 2)
-        min_size = max(5, int(available_height * .22))
-        max_size = max(min_size, int(available_height * .82))
-        size = round(min_size + (max_size - min_size) * progress)
-        mask = _flying_raster(current, width, max(1, available_height - 2), size)
+        available_height = max(1, height)
+        max_size = max(5, int(available_height * .82))
+        mask = _flying_scaled_raster(current, width, max(1, available_height - 2),
+                                     max_size, round(progress * 64))
         if mask is not None:
             h, w = mask.shape
             x = max(0, (width - w) // 2)
-            top = preview_rows * 2
+            top = 0
             center = top + available_height * (.42 + .16 * progress)
             y = max(top, min(height - h, round(center - h / 2)))
             canvas[y:y + h, x:x + w] = mask
@@ -3579,9 +3580,6 @@ def render_flying_lyrics(watcher, cols, rows, accent, native_graphics=False):
     pixels = np.minimum(4, (canvas.astype(np.uint16) + 31) // 64).astype(np.uint8)
     result = []
     for row in range(rows):
-        if row < preview_rows:
-            result.append(previews[row])
-            continue
         top, bottom = pixels[2 * row], pixels[2 * row + 1]
         nonzero = np.flatnonzero(top | bottom)
         if not len(nonzero):
@@ -3612,18 +3610,36 @@ class FlyingLyricGraphics:
     """Optional smooth, transparent Kitty rendering; no external files or kitten process."""
     def __init__(self, enabled=None):
         self.enabled = kitty_available() if enabled is None else enabled
-        self.image_id = (os.getpid() % 1000000) * 10 + 130
-        self.placement_id = self.image_id + 1
+        base = (os.getpid() % 1000000) * 10 + 130
+        self.image_ids = (base, base + 1)
+        self.placement_id = base + 2
+        self.active_id = None
+        self.allocated = set()
         self.visible = False
+        self.needs_placement = False
         self.last_update = 0.0
         self.last_key = None
         self.position = None
 
     def clear(self):
-        if self.enabled and self.visible:
-            DecorationRenderer._send(f"a=d,d=I,i={self.image_id},q=2")
-        self.visible, self.last_key, self.position = False, None, None
+        if self.enabled:
+            for image_id in sorted(self.allocated):
+                DecorationRenderer._send(f"a=d,d=I,i={image_id},q=2")
+        self.allocated.clear()
+        self.active_id, self.visible, self.last_key, self.position = None, False, None, None
+        self.needs_placement = False
         self.last_update = 0.0
+
+    def invalidate(self):
+        # CSI 2J removes Kitty placements, but leaves transmitted image data.
+        if self.visible:
+            self.needs_placement = True
+
+    def _place(self, image_id, position):
+        row, width, height = position
+        sys.stdout.write(f'\x1b7\x1b[{row};1H')
+        DecorationRenderer._send(f'a=p,i={image_id},p={self.placement_id},c={width},r={height},z=-1,q=2,C=1')
+        sys.stdout.write('\x1b8')
 
     def draw(self, watcher, cols, rows, header_rows, accent):
         if not self.enabled:
@@ -3642,7 +3658,7 @@ class FlyingLyricGraphics:
         progress = max(0.0, min(1.0, (pos - times[index]) / max(.2, end - times[index])))
         # A modest image update rate avoids PNG encoding and graphics traffic
         # at 120 FPS. Normal text, controls and the audio UI still run at FPS.
-        phase = round(progress * 32)
+        phase = round(progress * 64)
         color = tuple(max(0, min(255, int(c))) for c in accent)
         color = tuple(round(c / 16) * 16 if c < 248 else 255 for c in color)
         text = texts[index]
@@ -3650,16 +3666,17 @@ class FlyingLyricGraphics:
         now = time.monotonic()
         must_update = (self.last_key is None or key[:2] != self.last_key[:2] or
                        key[3:6] != self.last_key[3:6])
-        if key != self.last_key and (must_update or now - self.last_update >= 1 / 15):
+        if key != self.last_key and (must_update or now - self.last_update >= 1 / 24):
             try:
-                cell_cols, cell_rows = max(1, cols - 1), max(1, rows - 2)
+                cell_cols, cell_rows = max(1, cols - 1), max(1, rows)
                 # Use a bounded pixel buffer with the usual terminal 1:2 cell
                 # ratio. Kitty scales it to the exact placement rectangle.
                 pixel_scale = min(9.0, 1152 / cell_cols, 576 / (2 * cell_rows))
                 w = max(1, round(cell_cols * pixel_scale))
                 h = max(1, round(cell_rows * 2 * pixel_scale))
-                desired = round(max(20, min(80, h * (.18 + .35 * progress))))
-                mask = _flying_raster(text, w, max(2, h - 8), desired)
+                # Lay out each lyric once at its largest size and scale that
+                # same layout. Rewrapping while growing causes visible jumps.
+                mask = _flying_scaled_raster(text, w, max(2, h - 8), 80, phase)
                 if mask is None:
                     self.clear()
                     self.enabled = False
@@ -3674,26 +3691,31 @@ class FlyingLyricGraphics:
                 buf = io.BytesIO()
                 canvas.save(buf, format='PNG', compress_level=1)
                 encoded = base64.b64encode(buf.getvalue()).decode('ascii')
-                self.clear()
+                # Double-buffer: upload and place the next image BEFORE
+                # deleting the previous one. No blank frame between updates.
+                old_id = self.active_id
+                new_id = self.image_ids[1] if old_id == self.image_ids[0] else self.image_ids[0]
+                self.allocated.add(new_id)
                 for off in range(0, len(encoded), 4096):
                     chunk = encoded[off:off + 4096]
                     more = int(off + 4096 < len(encoded))
-                    control = f'a=t,f=100,t=d,i={self.image_id},q=2,m={more}' if off == 0 else f'm={more},q=2'
+                    control = f'a=t,f=100,t=d,i={new_id},q=2,m={more}' if off == 0 else f'm={more},q=2'
                     DecorationRenderer._send(control, chunk)
-                self.visible = True
-                self.last_key = key
-                self.last_update = now
-                self.position = (header_rows + 3, cell_cols, cell_rows)
+                position = (header_rows + 1, cell_cols, cell_rows)
+                self._place(new_id, position)
+                if old_id is not None:
+                    DecorationRenderer._send(f'a=d,d=I,i={old_id},q=2')
+                    self.allocated.discard(old_id)
+                self.active_id, self.visible, self.needs_placement = new_id, True, False
+                self.last_key, self.last_update, self.position = key, now, position
             except Exception:
                 # Fall back to block rendering on subsequent frames.
                 self.clear()
                 self.enabled = False
                 return
-        if self.visible and self.position:
-            row, width, height = self.position
-            sys.stdout.write(f'\x1b7\x1b[{row};1H')
-            DecorationRenderer._send(f'a=p,i={self.image_id},p={self.placement_id},c={width},r={height},z=-1,q=2,C=1')
-            sys.stdout.write('\x1b8')
+        elif self.visible and self.position and self.needs_placement:
+            self._place(self.active_id, self.position)
+            self.needs_placement = False
 
 
 def render(vals, colors, rows, pulse, status="", extra=None, header=None, flying=None):
@@ -4004,13 +4026,15 @@ def main():
                     SETTINGS["lyrics"] = not SETTINGS["lyrics"]
                     save_settings()
                     sys.stdout.write("\x1b[2J")
+                    flying_graphics.invalidate()
                     decoration_renderer.invalidate()
                 elif key in ("t", "T"):
                     SETTINGS["show_title"] = not SETTINGS["show_title"]
                     save_settings()
                     sys.stdout.write("\x1b[2J")
+                    flying_graphics.invalidate()
                     decoration_renderer.invalidate()
-                elif key in ("[", "]"):
+                elif key in ("[", "]"): 
                     step = -0.25 if key == "[" else 0.25
                     SETTINGS["lyrics_offset"] = round(
                         max(-5.0, min(5.0, SETTINGS["lyrics_offset"] + step)), 2
@@ -4053,6 +4077,7 @@ def main():
                 analyzer = Analyzer(nbars)
                 current = gradient(active_palette(watcher.palette), nbars)
                 sys.stdout.write("\x1b[2J")
+                flying_graphics.invalidate()
                 decoration_renderer.invalidate()
 
             target = gradient(active_palette(watcher.palette), analyzer.nbars)
