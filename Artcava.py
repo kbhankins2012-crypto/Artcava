@@ -18,6 +18,7 @@ Keys  : S = settings   Q = quit   L = lyrics on/off   T = song title on/off
         Click or drag the progress bar = jump to any point in the song
         Click a visible synced lyric line = jump to that line
         Lyric animation and lyric font = Settings
+        Flying lyrics = Settings > Look (replaces Bars/Mirror while enabled)
         Audio DSP = Settings > Audio (master volume, bass, mid, treble, 5-band EQ).
                     All audio controls live only in Settings; the main
                     visualizer screen is unchanged.
@@ -50,6 +51,7 @@ Kitty transparency:
 import base64
 import bisect
 import colorsys
+import functools
 import hashlib
 import io
 import json
@@ -71,7 +73,7 @@ import urllib.request
 import webbrowser
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFont
 
 RATE = 44100
 FFT_SIZE = 2048
@@ -139,6 +141,8 @@ COLOR_PRESETS = {
 DEFAULTS = {
     "color_mode": "Album art",
     "visualization": "Bars",
+    # A separate override keeps the user's previous Bars/Mirror selection.
+    "flying_lyrics": False,
     "bar_width": BAR_W,
     "gap": GAP,
     "sensitivity": 1.0,
@@ -375,7 +379,7 @@ def load_settings():
     if SETTINGS.get("lyric_font") not in LYRIC_FONTS:
         SETTINGS["lyric_font"] = DEFAULTS["lyric_font"]
 
-    for flag in ("lyrics", "show_title", "reflection", "audio_enabled"):
+    for flag in ("lyrics", "show_title", "reflection", "audio_enabled", "flying_lyrics"):
         if not isinstance(SETTINGS[flag], bool):
             SETTINGS[flag] = DEFAULTS[flag]
 
@@ -1193,18 +1197,19 @@ _TEXT, _BRIGHT, _MUTED, _GREEN, _TRACK = (200, 205, 218), (236, 239, 248), (112,
 
 # Rows are grouped into sections; each entry is the index of the first row in that section.
 # Audio rows live only here in Settings; the main visualizer screen is unchanged.
-SETTINGS_SECTIONS = {0: "LOOK", 8: "LYRICS & TITLE", 13: "WINDOW", 14: "AUDIO",
-                     25: "WATER REFLECTION", 29: "DECORATIONS", 34: "UPDATES"}
+SETTINGS_SECTIONS = {0: "LOOK", 9: "LYRICS & TITLE", 14: "WINDOW", 15: "AUDIO",
+                     26: "WATER REFLECTION", 30: "DECORATIONS", 35: "UPDATES"}
 SETTINGS_HELP = [
     "Bar colors. 'Album art' follows the cover; the others are fixed palettes, plus your own.",
     "Save the current colors as your own theme, then rename or delete saved themes.",
     "Bars rise from the bottom. Mirror grows outward from the middle.",                    # 1  Visualization
+    "Replace Bars or Mirror with synced lyrics flying toward you. Off restores your selection.",
     "How many columns wide each bar is.",                                                  # 2  Bar width
     "Empty columns between the bars.",                                                     # 3  Bar spacing
     "How strongly the bars react to the music.",                                           # 4  Sensitivity
     "How slowly the bars fall back down. Higher is smoother.",                             # 5  Bar smoothing
     "How much the bars brighten on a beat.",                                               # 6  Beat flash
-    "Show synced lyrics under the bars (looked up on LRCLIB).",                            # 7  Lyrics
+    "Show synced lyrics under the visualization (looked up on LRCLIB).",                             # 7  Lyrics
     "Show lyrics earlier (+) or later (-). The [ and ] keys do the same.",                 # 8  Lyrics timing
     "How lyric lines move: fade, slide, karaoke fill, or all of it.",                      # 9  Lyric animation
     "Restyles the lyric text. Some styles need a font with math symbols.",                 # 10 Lyric font
@@ -1283,6 +1288,10 @@ def _slider(fraction, cells, accent):
 def settings_widget(i, accent, palette, compact=False):
     """The value column for settings row i, as colored text (foreground colors only)."""
     s = SETTINGS
+    if i == 3:
+        return f"{_fg(_GREEN)}● On " if s.get("flying_lyrics") else f"{_fg(_MUTED)}○ Off"
+    if i > 3:
+        i -= 1  # Map remaining widgets to the original settings indices.
     # The newer color-theme manager is row 1. The remaining implementation
     # uses the earlier audio-settings indices after removing that one row.
     if i == 1:
@@ -1547,7 +1556,7 @@ def settings_menu(update_checker=None, update_ui_state=None, decoration_renderer
                   art_watcher=None, accent=None, audio_dsp=None):
     """Display and edit Artcava's settings, including five decoration slots."""
     rows = [
-        "Color theme", "Custom color themes", "Visualization", "Bar width", "Bar spacing",
+        "Color theme", "Custom color themes", "Visualization", "Flying lyrics", "Bar width", "Bar spacing",
         "Sensitivity", "Bar smoothing", "Beat flash", "Lyrics",
         "Lyrics timing", "Lyric animation", "Lyric font", "Song title", "Opacity",
         "Audio processing", "Audio presets", "Master volume", "Bass boost", "Midrange", "Treble",
@@ -1562,7 +1571,13 @@ def settings_menu(update_checker=None, update_ui_state=None, decoration_renderer
     def change(direction):
         if selected == 1:
             return "Press Enter to manage custom color themes."
-        audio_index = selected if selected < 1 else selected - 1
+        if selected == 3:
+            SETTINGS["flying_lyrics"] = not SETTINGS["flying_lyrics"]
+            if SETTINGS["flying_lyrics"]:
+                return "Flying lyrics on - replaces Bars or Mirror until turned off."
+            return f"Flying lyrics off - restored {SETTINGS['visualization']}."
+        legacy_selected = selected - 1 if selected > 3 else selected
+        audio_index = legacy_selected if legacy_selected < 1 else legacy_selected - 1
         if audio_index == 14:
             return f"Applied preset: {cycle_audio_preset(direction)}"
         row = audio_index if audio_index < 14 else audio_index - 1
@@ -1573,6 +1588,7 @@ def settings_menu(update_checker=None, update_ui_state=None, decoration_renderer
         elif row == 1:
             idx = VISUALIZATIONS.index(SETTINGS["visualization"])
             SETTINGS["visualization"] = VISUALIZATIONS[(idx + direction) % len(VISUALIZATIONS)]
+            SETTINGS["flying_lyrics"] = False
         elif row == 2:
             SETTINGS["bar_width"] = max(1, min(4, SETTINGS["bar_width"] + direction))
         elif row == 3:
@@ -1670,14 +1686,14 @@ def settings_menu(update_checker=None, update_ui_state=None, decoration_renderer
             elif selected == 1 and key in ("\r", "\n"):
                 custom_color_theme_menu(art_watcher)
                 message = "Custom color themes closed."
-            elif selected == 15 and key in ("\r", "\n"):
+            elif selected == 16 and key in ("\r", "\n"):
                 message = audio_presets_menu()
-            elif 29 <= selected <= 33 and key in ("\r", "\n"):
+            elif 30 <= selected <= 34 and key in ("\r", "\n"):
                 if decoration_renderer is None:
                     message = "Decoration renderer is unavailable."
                 else:
-                    decoration_menu(selected - 29, decoration_renderer)
-                    message = f"Decoration slot {selected - 28} settings closed."
+                    decoration_menu(selected - 30, decoration_renderer)
+                    message = f"Decoration slot {selected - 29} settings closed."
             elif selected == len(rows) - 1 and key in ("\r", "\n"):
                 if update_checker is None:
                     message = "Update checker is unavailable."
@@ -2725,7 +2741,7 @@ class LyricsWatcher(threading.Thread):
             return None
 
     def poll(self):
-        if not (SETTINGS["lyrics"] or SETTINGS["show_title"]):
+        if not (SETTINGS["lyrics"] or SETTINGS["show_title"] or SETTINGS.get("flying_lyrics")):
             self.key = None
             self.data = ("idle", [], [])
             return
@@ -2752,7 +2768,7 @@ class LyricsWatcher(threading.Thread):
             self.anchor_t = time.monotonic()
         self.playing = status == "Playing"
 
-        if not SETTINGS["lyrics"]:
+        if not (SETTINGS["lyrics"] or SETTINGS.get("flying_lyrics")):
             self.key = None
             self.data = ("idle", [], [])
             return
@@ -3323,10 +3339,118 @@ def render_reflection(vals, colors, bar_rows, reflection_rows, pulse):
     return lines
 
 
-def render(vals, colors, rows, pulse, status="", extra=None, header=None):
+@functools.lru_cache(maxsize=128)
+def _flying_text_mask(text):
+    """Rasterize a lyric once using Pillow's bundled font, no external assets."""
+    text = ''.join(ch for ch in text[:160] if ch.isprintable())
+    if not text.strip():
+        return None
+    try:
+        bitmap = ImageFont.load_default().getmask(text, mode="L")
+        if not bitmap.size[0] or not bitmap.size[1]:
+            return None
+        return Image.frombytes("L", bitmap.size, bytes(bitmap))
+    except (OSError, ValueError, UnicodeError):
+        return None
+
+
+@functools.lru_cache(maxsize=256)
+def _flying_scaled_mask(text, width, height):
+    base = _flying_text_mask(text)
+    if base is None:
+        return None
+    resampling = getattr(Image, "Resampling", Image).NEAREST
+    return np.asarray(base.resize((width, height), resampling)) > 80
+
+
+def render_flying_lyrics(watcher, cols, rows, accent):
+    """Perspective-like lyric approach using the song clock, not wall time."""
+    cols, rows = max(1, int(cols)), max(1, int(rows))
+    # Keep the last terminal column unused to avoid accidental line wrapping.
+    width = max(1, cols - 1)
+    canvas = np.zeros((rows * 2, width), dtype=np.uint8)
+    data = watcher.data
+    state, times, texts = data
+
+    def message(label):
+        safe = fit(label, max(1, width - 2))
+        pad = max(0, (width - text_width(safe)) // 2)
+        lines = ["\x1b[K"] * rows
+        lines[rows // 2] = " " * pad + _fg(_MUTED) + safe + "\x1b[0m\x1b[K"
+        return lines
+
+    if (state != "ok" or not times or not texts or
+            getattr(watcher, "lyric_track", None) != getattr(watcher, "track", None) or
+            getattr(watcher, "lyric_player", None) != getattr(watcher, "player", None)):
+        return message("Searching for synced lyrics…" if state == "loading" else
+                       "No synced lyrics available" if state == "none" else
+                       "Play a song with synced lyrics")
+
+    pos = max(0.0, watcher.position() + SETTINGS["lyrics_offset"])
+    index = bisect.bisect_right(times, pos) - 1
+    height = rows * 2
+
+    def draw_word(text, depth, center_y, value):
+        base = _flying_text_mask(text)
+        if base is None:
+            return
+        bw, bh = base.size
+        # Scale relative to the size that fits this line. Even long lyrics
+        # therefore grow visibly instead of being full-width from frame one.
+        max_scale = min(6.0, width / max(1, bw), max(1, height - 2) / max(1, bh))
+        scale = max_scale * depth
+        w = max(1, min(width, round(bw * scale)))
+        h = max(1, min(height, round(bh * scale)))
+        mask = _flying_scaled_mask(text, w, h)
+        if mask is None:
+            return
+        x = max(0, (width - w) // 2)
+        y = max(0, min(height - h, int(center_y - h / 2)))
+        area = canvas[y:y + h, x:x + w]
+        area[mask] = np.maximum(area[mask], value)
+
+    # The upcoming line recedes near the vanishing point. The current line
+    # advances and grows until the next timestamp takes its place.
+    next_index = index + 1
+    if 0 <= next_index < min(len(times), len(texts)):
+        if index < 0:
+            approach = max(0.0, min(1.0, 1.0 - (times[next_index] - pos) / 5.0))
+        else:
+            duration = max(0.2, times[next_index] - times[index])
+            approach = max(0.0, min(1.0, (pos - times[index]) / duration))
+        draw_word(texts[next_index], .18 + .16 * approach,
+                  height * (.20 + .08 * approach), 1)
+    if 0 <= index < min(len(times), len(texts)):
+        end = times[index + 1] if index + 1 < len(times) else times[index] + 5.0
+        duration = max(.2, end - times[index])
+        progress = max(0.0, min(1.0, (pos - times[index]) / duration))
+        draw_word(texts[index], .35 + .65 * progress,
+                  height * (.40 + .24 * progress), 2)
+
+    # Half-blocks combine two vertical pixels per terminal row. Quantized
+    # colors keep output short and leave the user's terminal background alone.
+    color = tuple(int(c) for c in accent)
+    shades = {1: _fg(_mix((0, 0, 0), color, .45)), 2: _fg(color, True)}
+    result = []
+    for row in range(rows):
+        parts, last_style = [], None
+        for upper, lower in zip(canvas[2 * row], canvas[2 * row + 1]):
+            value = int(max(upper, lower))
+            style = shades.get(value)
+            if style and style != last_style:
+                parts.append(style)
+                last_style = style
+            parts.append("█" if upper and lower else "▀" if upper else "▄" if lower else " ")
+        result.append("".join(parts).rstrip() + "\x1b[0m\x1b[K")
+    return result
+
+
+def render(vals, colors, rows, pulse, status="", extra=None, header=None, flying=None):
     """Compose the selected spectrum style with the shared header and lyrics."""
     lines = list(header) if header else []
-    if SETTINGS["visualization"] == "Mirror":
+    if flying is not None:
+        lines.extend(flying)
+    elif SETTINGS["visualization"] == "Mirror":
         lines.extend(render_mirror(vals, colors, rows, pulse))
     else:
         split = reflection_split(rows) if SETTINGS["reflection"] else None
@@ -3705,10 +3829,17 @@ def main():
             lyric_hit_size = (cols, lines)
             lyric_blocked = []
 
+            flying = None
+            if SETTINGS.get("flying_lyrics"):
+                try:
+                    flying = render_flying_lyrics(lyrics, cols, rows, accent)
+                except Exception:
+                    # Cosmetic rendering must not stop audio or the main UI.
+                    flying = ["\x1b[K"] * rows
             frame = render(
                 vals, current, rows, analyzer.pulse,
                 status_line(watcher) if debug else "",
-                extra, header,
+                extra, header, flying=flying,
             )
 
             if action_message and time.monotonic() < action_message_until:
