@@ -51,6 +51,7 @@ Kitty transparency:
 import base64
 import bisect
 import colorsys
+import concurrent.futures
 import functools
 import hashlib
 import io
@@ -3455,7 +3456,7 @@ def _flying_font(size):
         return ImageFont.load_default()          # older Pillow (bitmap fallback)
 
 
-@functools.lru_cache(maxsize=256)
+@functools.lru_cache(maxsize=64)
 def _flying_raster(text, width, height, desired_size):
     """Wrap at natural aspect ratio and supersample anti-aliased letterforms."""
     text = ''.join(ch for ch in text[:200] if ch.isprintable()).strip()
@@ -3519,13 +3520,13 @@ def _flying_raster(text, width, height, desired_size):
     return None
 
 
-@functools.lru_cache(maxsize=256)
+@functools.lru_cache(maxsize=32)
 def _flying_scaled_raster(text, width, height, max_size, phase):
     """Grow a single stable layout, so words never jump between lines."""
     base = _flying_raster(text, width, height, max_size)
     if base is None:
         return None
-    factor = .58 + .42 * max(0, min(64, phase)) / 64
+    factor = .58 + .42 * max(0, min(512, phase)) / 512
     out_width = max(1, round(base.shape[1] * factor))
     out_height = max(1, round(base.shape[0] * factor))
     resampling = getattr(Image, 'Resampling', Image).LANCZOS
@@ -3555,6 +3556,10 @@ def render_flying_lyrics(watcher, cols, rows, accent, native_graphics=False):
                        "No synced lyrics available" if state == "none" else
                        "Play a song with synced lyrics")
 
+    if native_graphics:
+        # The Kitty image is drawn separately; avoid rebuilding empty pixels
+        # for every 120 FPS visualizer frame.
+        return ["\x1b[K"] * rows
     pos = max(0.0, watcher.position() + SETTINGS["lyrics_offset"])
     index = bisect.bisect_right(times, pos) - 1
     height = rows * 2
@@ -3569,7 +3574,7 @@ def render_flying_lyrics(watcher, cols, rows, accent, native_graphics=False):
         available_height = max(1, height)
         max_size = max(5, int(available_height * .82))
         mask = _flying_scaled_raster(current, width, max(1, available_height - 2),
-                                     max_size, round(progress * 64))
+                                     max_size, round(progress * 512))
         if mask is not None:
             h, w = mask.shape
             x = max(0, (width - w) // 2)
@@ -3611,8 +3616,34 @@ def render_flying_lyrics(watcher, cols, rows, accent, native_graphics=False):
     return result
 
 
+def _make_flying_png(text, cols, rows, phase, color):
+    """Prepare one Kitty frame off the render thread; never write to the terminal."""
+    cell_cols, cell_rows = max(1, cols - 1), max(1, rows)
+    pixel_scale = min(9.0, 1152 / cell_cols, 576 / (2 * cell_rows))
+    w = max(1, round(cell_cols * pixel_scale))
+    h = max(1, round(cell_rows * 2 * pixel_scale))
+    mask = _flying_scaled_raster(text, w, max(2, h - 8), 80, phase)
+    if mask is None:
+        raise ValueError('Unable to render flying text')
+    # A palette PNG carries one 8-bit alpha value per pixel instead of four
+    # RGBA channels. This keeps the same smooth edges with far less terminal
+    # traffic and encoding work, important for animation over a terminal.
+    canvas = Image.new('P', (w, h), 0)
+    pixels = Image.fromarray(mask)
+    x = max(0, (w - pixels.width) // 2)
+    progress = max(0, min(512, phase)) / 512
+    center = h * (.42 + .16 * progress)
+    y = max(0, min(h - pixels.height, round(center - pixels.height / 2)))
+    canvas.paste(pixels, (x, y))
+    canvas.putpalette(list(color) * 256)
+    canvas.info['transparency'] = bytes(range(256))
+    buf = io.BytesIO()
+    canvas.save(buf, format='PNG', compress_level=1)
+    return base64.b64encode(buf.getvalue()).decode('ascii')
+
+
 class FlyingLyricGraphics:
-    """Optional smooth, transparent Kitty rendering; no external files or kitten process."""
+    """Smooth Kitty rendering with one bounded background frame in flight."""
     def __init__(self, enabled=None):
         self.enabled = kitty_available() if enabled is None else enabled
         base = (os.getpid() % 1000000) * 10 + 130
@@ -3625,8 +3656,18 @@ class FlyingLyricGraphics:
         self.last_update = 0.0
         self.last_key = None
         self.position = None
+        self._executor = None
+        self._future = None
+        self._future_key = None
+        self._future_epoch = 0
+        self._epoch = 0
+        self._last_request = 0.0
 
     def clear(self):
+        # A running PNG job may complete after the mode or track changes.
+        self._epoch += 1
+        if self._future is not None:
+            self._future.cancel()
         if self.enabled:
             for image_id in sorted(self.allocated):
                 DecorationRenderer._send(f"a=d,d=I,i={image_id},q=2")
@@ -3634,6 +3675,16 @@ class FlyingLyricGraphics:
         self.active_id, self.visible, self.last_key, self.position = None, False, None, None
         self.needs_placement = False
         self.last_update = 0.0
+        self._last_request = 0.0
+
+    def close(self):
+        self.clear()
+        if self._executor is not None:
+            try:
+                self._executor.shutdown(wait=False, cancel_futures=True)
+            except TypeError:  # Python versions without cancel_futures
+                self._executor.shutdown(wait=False)
+            self._executor = None
 
     def invalidate(self):
         # CSI 2J removes Kitty placements, but leaves transmitted image data.
@@ -3649,7 +3700,8 @@ class FlyingLyricGraphics:
     def draw(self, watcher, cols, rows, header_rows, accent):
         if not self.enabled:
             return
-        state, times, texts = watcher.data
+        data = watcher.data
+        state, times, texts = data
         if (rows < 5 or cols < 5 or state != 'ok' or not times or not texts or
                 watcher.lyric_track != watcher.track or watcher.lyric_player != watcher.player):
             self.clear()
@@ -3661,66 +3713,80 @@ class FlyingLyricGraphics:
             return
         end = times[index + 1] if index + 1 < len(times) else times[index] + 5.0
         progress = max(0.0, min(1.0, (pos - times[index]) / max(.2, end - times[index])))
-        # A modest image update rate avoids PNG encoding and graphics traffic
-        # at 120 FPS. Normal text, controls and the audio UI still run at FPS.
-        phase = round(progress * 64)
+        # Fine steps prevent slow lines from looking stuck between zooms.
+        phase = round(progress * 512)
         color = tuple(max(0, min(255, int(c))) for c in accent)
         color = tuple(round(c / 16) * 16 if c < 248 else 255 for c in color)
-        text = texts[index]
-        key = (id(watcher.data), index, phase, cols, rows, header_rows, color)
+        key = (id(data), index, phase, cols, rows, header_rows, color,
+               getattr(watcher, '_seek_generation', 0))
         now = time.monotonic()
-        must_update = (self.last_key is None or key[:2] != self.last_key[:2] or
-                       key[3:6] != self.last_key[3:6])
-        if key != self.last_key and (must_update or now - self.last_update >= 1 / 24):
+
+        # At most one job exists. Never wait for it or queue another job; if
+        # rendering is slow, skip old intermediate frames rather than lag.
+        if self._future is not None and self._future.done():
+            future, frame_key, epoch = self._future, self._future_key, self._future_epoch
+            self._future, self._future_key = None, None
             try:
-                cell_cols, cell_rows = max(1, cols - 1), max(1, rows)
-                # Use a bounded pixel buffer with the usual terminal 1:2 cell
-                # ratio. Kitty scales it to the exact placement rectangle.
-                pixel_scale = min(9.0, 1152 / cell_cols, 576 / (2 * cell_rows))
-                w = max(1, round(cell_cols * pixel_scale))
-                h = max(1, round(cell_rows * 2 * pixel_scale))
-                # Lay out each lyric once at its largest size and scale that
-                # same layout. Rewrapping while growing causes visible jumps.
-                mask = _flying_scaled_raster(text, w, max(2, h - 8), 80, phase)
-                if mask is None:
+                encoded = future.result()
+            except concurrent.futures.CancelledError:
+                encoded = None
+            except Exception:
+                if epoch == self._epoch:
                     self.clear()
                     self.enabled = False
                     return
-                canvas = Image.new('RGBA', (w, h), (0, 0, 0, 0))
-                pixels = Image.fromarray(mask)
-                x = max(0, (w - pixels.width) // 2)
-                center = h * (.42 + .16 * progress)
-                y = max(0, min(h - pixels.height, round(center - pixels.height / 2)))
-                ink = Image.new('RGBA', pixels.size, color + (255,))
-                canvas.paste(ink, (x, y), pixels)
-                buf = io.BytesIO()
-                canvas.save(buf, format='PNG', compress_level=1)
-                encoded = base64.b64encode(buf.getvalue()).decode('ascii')
-                # Double-buffer: upload and place the next image BEFORE
-                # deleting the previous one. No blank frame between updates.
-                old_id = self.active_id
-                new_id = self.image_ids[1] if old_id == self.image_ids[0] else self.image_ids[0]
-                self.allocated.add(new_id)
-                for off in range(0, len(encoded), 4096):
-                    chunk = encoded[off:off + 4096]
-                    more = int(off + 4096 < len(encoded))
-                    control = f'a=t,f=100,t=d,i={new_id},q=2,m={more}' if off == 0 else f'm={more},q=2'
-                    DecorationRenderer._send(control, chunk)
-                position = (header_rows + 1, cell_cols, cell_rows)
-                self._place(new_id, position)
-                if old_id is not None:
-                    DecorationRenderer._send(f'a=d,d=I,i={old_id},q=2')
-                    self.allocated.discard(old_id)
-                self.active_id, self.visible, self.needs_placement = new_id, True, False
-                self.last_key, self.last_update, self.position = key, now, position
-            except Exception:
-                # Fall back to block rendering on subsequent frames.
-                self.clear()
-                self.enabled = False
-                return
-        elif self.visible and self.position and self.needs_placement:
+                encoded = None
+            # Never display an old track, seek, size or substantially outdated
+            # position after a background job finishes.
+            current_frame = (epoch == self._epoch and frame_key[:2] == key[:2] and
+                             frame_key[3:6] == key[3:6] and frame_key[7] == key[7] and
+                             abs(frame_key[2] - key[2]) <= 128)
+            if encoded is not None and current_frame:
+                try:
+                    old_id = self.active_id
+                    new_id = self.image_ids[1] if old_id == self.image_ids[0] else self.image_ids[0]
+                    self.allocated.add(new_id)
+                    for off in range(0, len(encoded), 4096):
+                        chunk = encoded[off:off + 4096]
+                        more = int(off + 4096 < len(encoded))
+                        control = f'a=t,f=100,t=d,i={new_id},q=2,m={more}' if off == 0 else f'm={more},q=2'
+                        DecorationRenderer._send(control, chunk)
+                    position = (header_rows + 1, max(1, cols - 1), max(1, rows))
+                    # Place before deleting the old image: no blank flash.
+                    self._place(new_id, position)
+                    if old_id is not None:
+                        DecorationRenderer._send(f'a=d,d=I,i={old_id},q=2')
+                        self.allocated.discard(old_id)
+                    self.active_id, self.visible, self.needs_placement = new_id, True, False
+                    self.last_key, self.last_update, self.position = frame_key, now, position
+                except Exception:
+                    self.clear()
+                    self.enabled = False
+                    return
+
+        if self.visible and self.position and self.needs_placement:
             self._place(self.active_id, self.position)
             self.needs_placement = False
+
+        # Up to 30 image updates/sec, independent of the existing 120 FPS
+        # settings. Missed deadlines are dropped, not queued. New tracks,
+        # seeks and resizes bypass the interval for a quick response.
+        changed_context = (self.last_key is None or key[:2] != self.last_key[:2] or
+                           key[3:6] != self.last_key[3:6] or key[7] != self.last_key[7])
+        if (self._future is None and key != self.last_key and
+                (changed_context or now - self._last_request >= 1 / 30)):
+            try:
+                if self._executor is None:
+                    self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=1,
+                                                                          thread_name_prefix='artcava-fly')
+                self._future_epoch = self._epoch
+                self._future_key = key
+                self._future = self._executor.submit(_make_flying_png, texts[index], cols, rows, phase, color)
+                self._last_request = now
+            except Exception:
+                self.clear()
+                self.enabled = False
+
 
 
 def render(vals, colors, rows, pulse, status="", extra=None, header=None, flying=None):
@@ -4118,7 +4184,7 @@ def main():
             if SETTINGS.get("flying_lyrics"):
                 try:
                     flying = render_flying_lyrics(lyrics, cols, rows, accent,
-                                                   native_graphics=flying_graphics.enabled)
+                                                   native_graphics=flying_graphics.enabled and cols >= 5 and rows >= 5)
                 except Exception:
                     # Cosmetic rendering must not stop audio or the main UI.
                     flying = ["\x1b[K"] * rows
@@ -4169,7 +4235,7 @@ def main():
         except Exception:
             pass
         save_settings()
-        flying_graphics.clear()
+        flying_graphics.close()
         decoration_renderer.clear()
         if in_kitty:
             restore_kitty_opacity(original_opacity)
