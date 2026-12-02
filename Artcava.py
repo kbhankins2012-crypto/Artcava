@@ -1203,7 +1203,7 @@ SETTINGS_HELP = [
     "Bar colors. 'Album art' follows the cover; the others are fixed palettes, plus your own.",
     "Save the current colors as your own theme, then rename or delete saved themes.",
     "Bars rise from the bottom. Mirror grows outward from the middle.",                    # 1  Visualization
-    "Replace Bars or Mirror with synced lyrics flying toward you. Off restores your selection.",
+    "Flying lyrics replace Bars/Mirror and hide the lower lyrics. Off restores them.",
     "How many columns wide each bar is.",                                                  # 2  Bar width
     "Empty columns between the bars.",                                                     # 3  Bar spacing
     "How strongly the bars react to the music.",                                           # 4  Sensitivity
@@ -1574,7 +1574,7 @@ def settings_menu(update_checker=None, update_ui_state=None, decoration_renderer
         if selected == 3:
             SETTINGS["flying_lyrics"] = not SETTINGS["flying_lyrics"]
             if SETTINGS["flying_lyrics"]:
-                return "Flying lyrics on - replaces Bars or Mirror until turned off."
+                return "Flying lyrics on - bars and lower lyrics are hidden."
             return f"Flying lyrics off - restored {SETTINGS['visualization']}."
         legacy_selected = selected - 1 if selected > 3 else selected
         audio_index = legacy_selected if legacy_selected < 1 else legacy_selected - 1
@@ -3178,13 +3178,18 @@ def lyric_block(watcher, cols, accent, pulse=0.0, hitboxes=None):
     return ["\x1b[K", "\x1b[K", plain(msg, _LYRIC_DIM), "\x1b[K"]
 
 
+def show_bottom_lyrics(roomy):
+    """Temporarily hide the normal lyric block while flying mode is active."""
+    return bool(roomy and SETTINGS["lyrics"] and not SETTINGS.get("flying_lyrics"))
+
+
 def lyric_click(key, watcher, hitboxes, screen_size, current_size, blocked=()):
     """Seek the displayed lyric under a left click, not stale or obscured text."""
     match = re.fullmatch(r"\x1b\[<(\d+);(\d+);(\d+)([mM])", key)
     if not match or match.group(1) != "0" or match.group(4) != "M":
         return False
     x, y = int(match.group(2)), int(match.group(3))
-    if not SETTINGS["lyrics"] or screen_size != current_size:
+    if not SETTINGS["lyrics"] or SETTINGS.get("flying_lyrics") or screen_size != current_size:
         return False
     if any(top <= y <= bottom and left <= x <= right
            for top, bottom, left, right in blocked):
@@ -4086,7 +4091,9 @@ def main():
             vals = analyzer.update(reader.snapshot(), dt)
 
             roomy = lines >= 12
-            show_lyrics = SETTINGS["lyrics"] and roomy
+            # Flying lyrics replace the lower lyric block without changing its
+            # saved preference. This also frees the extra rows for the effect.
+            show_lyrics = show_bottom_lyrics(roomy)
             show_title = SETTINGS["show_title"] and roomy
             rows = max(
                 1,
