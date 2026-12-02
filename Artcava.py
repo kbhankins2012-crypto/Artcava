@@ -73,7 +73,7 @@ import urllib.request
 import webbrowser
 
 import numpy as np
-from PIL import Image, ImageFont
+from PIL import Image, ImageDraw, ImageFont
 
 RATE = 44100
 FFT_SIZE = 2048
@@ -112,8 +112,8 @@ LYRIC_ANIMATION_HELP = {
     "Off": "Lyric lines change instantly.",
     "Fade": "Lines cross-fade smoothly when the song moves to the next one.",
     "Slide": "Fade, plus the new line glides in from the side.",
-    "Karaoke": "Fade, plus the current line fills in as it is sung.",
-    "Lively": "Everything: fade, slide, karaoke fill, a glow on the beat and a gentle shimmer.",
+    "Karaoke": "Fade and timed fill; estimates word timing when only line timestamps exist.",
+    "Lively": "Fade, slide, timed fill, beat glow and a gentle shimmer.",
 }
 LYRIC_FONTS = ("Normal", "Bold", "Italic", "Script", "Gothic", "Double-struck",
                "Monospace", "Sans bold", "Small caps", "Wide")
@@ -2537,24 +2537,55 @@ HEADER_ROWS = 2
 PROGRESS_MAX_WIDTH = 100         # widest the progress bar gets (wider = finer seeking)
 SEP = "\x1f"
 LRC_TAG = re.compile(r"\[(\d+):(\d+(?:\.\d+)?)\]")
-LRC_WORD = re.compile(r"<\d+:\d+(?:\.\d+)?>")
+LRC_WORD = re.compile(r"<(\d+):(\d+(?:\.\d+)?)>")
 TITLE_NOISE = re.compile(
     r"\s*[\(\[][^\)\]]*(official|lyric|video|audio|visuali[sz]er|\bhd\b|4k)[^\)\]]*[\)\]]",
     re.I,
 )
 
 
-def parse_lrc(text):
+def parse_lrc_detailed(text):
+    """Return line timestamps and any enhanced LRC inline character boundaries.
+
+    Standard LRCLIB LRC normally has line timestamps only. Inline timestamps,
+    when present, are absolute song times and mark where the following text
+    starts. Invalid or unordered inline times are ignored for that line.
+    """
     out = []
     for raw in text.splitlines():
         tags = LRC_TAG.findall(raw)
         if not tags:
             continue
-        line = LRC_WORD.sub("", LRC_TAG.sub("", raw)).strip()
+        content = LRC_TAG.sub("", raw)
+        pieces, marks, chars, last = [], [], 0, 0
+        for match in LRC_WORD.finditer(content):
+            part = content[last:match.start()]
+            pieces.append(part)
+            chars += len(part)
+            marks.append((int(match.group(1)) * 60 + float(match.group(2)), chars))
+            last = match.end()
+        pieces.append(content[last:])
+        raw_line = ''.join(pieces)
+        leading = len(raw_line) - len(raw_line.lstrip())
+        line = raw_line.strip()
+        marks = [(t, max(0, min(len(line), p - leading))) for t, p in marks]
+        if any(marks[j][0] < marks[j-1][0] for j in range(1, len(marks))):
+            marks = []
+        first_line_time = int(tags[0][0]) * 60 + float(tags[0][1])
         for minutes, seconds in tags:
-            out.append((int(minutes) * 60 + float(seconds), line))
+            line_time = int(minutes) * 60 + float(seconds)
+            delta = line_time - first_line_time
+            shifted = [(t + delta, p) for t, p in marks]
+            if shifted and shifted[0][1] > 0:
+                shifted.insert(0, (line_time, 0))
+            out.append((line_time, line, shifted))
     out.sort(key=lambda item: item[0])
     return out
+
+
+def parse_lrc(text):
+    # Preserve the existing public line-only API and cached .lrc format.
+    return [(t, line) for t, line, _ in parse_lrc_detailed(text)]
 
 
 def http_json(path, params):
@@ -2651,6 +2682,10 @@ class LyricsWatcher(threading.Thread):
         self.seek_preview = None      # seconds shown while the progress bar is being dragged
         self.hold_until = 0.0         # ignore polled positions until the player catches up
         self.seek_failed = False
+        self.word_timings = None      # (data object, per-line enhanced LRC marks)
+        self._lyric_lock = threading.Lock()
+        self._load_generation = 0
+        self._seek_generation = 0
 
     def position(self):
         if self.seek_preview is not None:          # dragging: show where the bar is being moved
@@ -2669,6 +2704,8 @@ class LyricsWatcher(threading.Thread):
             seconds = min(seconds, max(0.0, length - (0.01 if precise else 1.0)))
         seconds = max(0.0, seconds)
         now = time.monotonic()
+        self._seek_generation += 1
+        seek_generation = self._seek_generation
         self.anchor_pos, self.anchor_t = seconds, now           # show the jump immediately
         self.hold_until = now + 1.2                             # ignore a stale position while the player catches up
         player = self.player
@@ -2691,7 +2728,7 @@ class LyricsWatcher(threading.Thread):
                     failed = result.returncode != 0
             except (OSError, subprocess.TimeoutExpired):
                 failed = True
-            if failed:
+            if failed and self._seek_generation == seek_generation:
                 self.seek_failed = True
                 self.hold_until = 0.0                           # go back to showing the real position
 
@@ -2736,59 +2773,86 @@ class LyricsWatcher(threading.Thread):
                 ["playerctl", f"--player={player}", "position"],
                 capture_output=True, text=True, timeout=2,
             )
-            return float(out.stdout.strip())
-        except (FileNotFoundError, subprocess.TimeoutExpired, ValueError):
+            value = float(out.stdout.strip())
+            return value if out.returncode == 0 and math.isfinite(value) and value >= 0 else None
+        except (OSError, subprocess.TimeoutExpired, ValueError):
             return None
 
     def poll(self):
         if not (SETTINGS["lyrics"] or SETTINGS["show_title"] or SETTINGS.get("flying_lyrics")):
-            self.key = None
-            self.data = ("idle", [], [])
+            with self._lyric_lock:
+                self._load_generation += 1
+                self.key, self.data, self.word_timings = None, ("idle", [], []), None
             return
 
         info = self.now_playing()
         if info is None:
-            self.track = None
+            with self._lyric_lock:
+                self._load_generation += 1
+                self.track, self.player, self.key = None, None, None
+                self.data, self.word_timings = ("idle", [], []), None
+            self.playing = False
             return
 
         player, status, artist, title, album, length = info
-        self.player = player
-        self.track = (
-            title,
-            album,
-            re.sub(r"\s*-\s*Topic$", "", artist).strip(),
-            length,
-        )
+        track = (title, album, re.sub(r"\s*-\s*Topic$", "", artist).strip(), length)
+        changed = self.player != player or self.track != track
+        with self._lyric_lock:
+            if changed:
+                self._load_generation += 1
+                self.key, self.data, self.word_timings = None, ("idle", [], []), None
+                self.hold_until = 0.0
+                self.anchor_pos, self.anchor_t = 0.0, time.monotonic()
+            self.player, self.track = player, track
 
-        # Keep playback position updated even when synced lyrics are disabled,
-        # because the same clock drives the on-screen song progress bar.
+        # Timestamp the position query, not the whole metadata/network cycle.
+        # Midpoint compensates for playerctl round-trip latency; a sample that
+        # raced with a local seek is discarded instead of undoing that seek.
+        seek_generation = self._seek_generation
+        start = time.monotonic()
         pos = self.read_position(player)
-        if pos is not None and time.monotonic() >= self.hold_until:
+        end = time.monotonic()
+        if (pos is not None and self._seek_generation == seek_generation and
+                end >= self.hold_until):
             self.anchor_pos = max(0.0, pos)
-            self.anchor_t = time.monotonic()
+            self.anchor_t = (start + end) / 2 if status == "Playing" else end
+        elif self.playing and status != "Playing":
+            self.anchor_pos = self.position()
+            self.anchor_t = end
         self.playing = status == "Playing"
 
         if not (SETTINGS["lyrics"] or SETTINGS.get("flying_lyrics")):
-            self.key = None
-            self.data = ("idle", [], [])
+            with self._lyric_lock:
+                self._load_generation += 1
+                self.key, self.data, self.word_timings = None, ("idle", [], []), None
             return
 
         key = (artist, title, album, round(length))
         if key != self.key:
-            # IMPORTANT: lyrics_offset is a user preference, not per-track
-            # state. Never reset or modify it when the song changes. The value
-            # is loaded from settings.json and changes only through the user's
-            # Lyrics timing controls; save_settings() persists those changes.
-            self.key = key
-            self.data = ("loading", [], [])
-            text = load_lyrics(artist, title, album, length)
-            parsed = parse_lrc(text) if text else []
-            if parsed:
-                self.lyric_track = self.track
-                self.lyric_player = self.player
-                self.data = ("ok", [t for t, _ in parsed], [l for _, l in parsed])
-            else:
-                self.data = ("none", [], [])
+            with self._lyric_lock:
+                self._load_generation += 1
+                generation = self._load_generation
+                self.key, self.data, self.word_timings = key, ("loading", [], []), None
+
+            def fetch():
+                try:
+                    text = load_lyrics(artist, title, album, length)
+                    parsed = parse_lrc_detailed(text) if text else []
+                except Exception:
+                    parsed = []
+                with self._lyric_lock:
+                    if (generation != self._load_generation or self.track != track or
+                            self.player != player or self.key != key):
+                        return
+                    if parsed:
+                        data = ("ok", [t for t, _, _ in parsed], [line for _, line, _ in parsed])
+                        self.lyric_track, self.lyric_player = track, player
+                        self.word_timings = (data, [marks for _, _, marks in parsed])
+                        self.data = data
+                    else:
+                        self.data, self.word_timings = ("none", [], []), None
+            # Network requests must never freeze position updates for seconds.
+            threading.Thread(target=fetch, daemon=True).start()
 
     def run(self):
         while True:
@@ -2988,6 +3052,34 @@ def _fg(color, bold=False):
     return f"\x1b[{'1;' if bold else ''}38;2;{color[0]};{color[1]};{color[2]}m"
 
 
+def lyric_fill_count(length, pos, start, end, marks=None):
+    """Characters to fill using inline timestamps, or an honest line estimate.
+
+    A normal LRC gives only the start of each line: no algorithm can infer
+    exact sung word boundaries from those timestamps alone.
+    """
+    length = max(0, length)
+    if not length or pos < start:
+        return 0
+    end = max(start + .05, end)
+    marks = marks or []
+    # Do not extrapolate invalid timing metadata outside the line.
+    marks = [(t, p) for t, p in marks if start <= t <= end and 0 <= p <= length]
+    if marks and all(marks[j][0] >= marks[j-1][0] and marks[j][1] >= marks[j-1][1]
+                     for j in range(1, len(marks))):
+        if pos < marks[0][0]:
+            return 0
+        idx = bisect.bisect_right([mark[0] for mark in marks], pos) - 1
+        begin, char = marks[idx]
+        if idx + 1 < len(marks):
+            finish, next_char = marks[idx + 1]
+        else:
+            finish, next_char = end, length
+        fraction = max(0.0, min(1.0, (pos - begin) / max(.001, finish - begin)))
+        return min(length, int(char + (next_char - char) * fraction))
+    return min(length, int(length * max(0.0, min(1.0, (pos - start) / (end - start)))))
+
+
 def lyric_block(watcher, cols, accent, pulse=0.0, hitboxes=None):
     """LYRIC_ROWS terminal lines: a spacer, then the previous, current and next lyric.
 
@@ -3015,12 +3107,13 @@ def lyric_block(watcher, cols, accent, pulse=0.0, hitboxes=None):
         text, pad = place(text, shift)
         return " " * pad + attr + _fg(color, bold) + text + "\x1b[0m\x1b[K"
 
-    def sweep(text, age, gap, color, shift):
-        """The current line with a karaoke-style fill that follows the singing."""
-        text, pad = place(text, shift)
-        sing = min(max(gap - 0.15, 0.3), max(1.2, 0.085 * len(text)))   # time to "sing" the line
-        done = int(max(0.0, min(1.0, age / sing)) * len(text))
-        sung, head, rest = text[:done], text[done:done + 1], text[done + 1:]
+    def sweep(text, pos, start, end, marks, color, shift):
+        """Use exact inline boundaries if available; otherwise estimate over the line."""
+        shown, pad = place(text, shift)
+        # Font substitutions preserve character count; clipping is performed
+        # after determining timing so truncation does not accelerate the fill.
+        done = min(len(shown), lyric_fill_count(len(text), pos, start, end, marks))
+        sung, head, rest = shown[:done], shown[done:done + 1], shown[done + 1:]
         unsung = _mix(_LYRIC_DIM, color, 0.40)
         return (" " * pad + attr + _fg(color, True) + sung
                 + _fg(_mix(color, _WHITE, 0.65), True) + head
@@ -3072,8 +3165,11 @@ def lyric_block(watcher, cols, accent, pulse=0.0, hitboxes=None):
         cur_color = _mix(_LYRIC_DIM, color, ease)                    # ...the new one lights up...
         next_color = _mix((0, 0, 0), _LYRIC_DIM, ease)               # ...and the next fades in
         if mode in ("Karaoke", "Lively") and i >= 0 and not is_note:
-            gap = times[i + 1] - times[i] if i + 1 < len(times) else 5.0
-            cur_line = sweep(cur, age, gap, cur_color, shift)
+            length = float(watcher.track[3] or 0) if getattr(watcher, "track", None) else 0
+            end = times[i + 1] if i + 1 < len(times) else (length if length > times[i] else times[i] + 5.0)
+            timing = getattr(watcher, "word_timings", None)
+            marks = timing[1][i] if timing and timing[0] is data and i < len(timing[1]) else None
+            cur_line = sweep(cur, pos, times[i], end, marks, cur_color, shift)
         else:
             cur_line = plain(cur, cur_color, True, shift)
         return ["\x1b[K", plain(prev, prev_color), cur_line, plain(nxt, next_color)]
@@ -3339,31 +3435,86 @@ def render_reflection(vals, colors, bar_rows, reflection_rows, pulse):
     return lines
 
 
-@functools.lru_cache(maxsize=128)
-def _flying_text_mask(text):
-    """Rasterize a lyric once using Pillow's bundled font, no external assets."""
-    text = ''.join(ch for ch in text[:160] if ch.isprintable())
-    if not text.strip():
-        return None
+@functools.lru_cache(maxsize=96)
+def _flying_font(size):
+    """Prefer a real scalable system font; fall back to Pillow's bundled font."""
+    for name in ("DejaVuSans-Bold.ttf", "LiberationSans-Bold.ttf",
+                 "NotoSans-Bold.ttf", "DejaVuSans.ttf"):
+        try:
+            return ImageFont.truetype(name, size)
+        except (OSError, ValueError):
+            continue
     try:
-        bitmap = ImageFont.load_default().getmask(text, mode="L")
-        if not bitmap.size[0] or not bitmap.size[1]:
-            return None
-        return Image.frombytes("L", bitmap.size, bytes(bitmap))
-    except (OSError, ValueError, UnicodeError):
-        return None
+        return ImageFont.load_default(size=size)  # Pillow >= 10.1
+    except TypeError:
+        return ImageFont.load_default()          # older Pillow (bitmap fallback)
 
 
 @functools.lru_cache(maxsize=256)
-def _flying_scaled_mask(text, width, height):
-    base = _flying_text_mask(text)
-    if base is None:
+def _flying_raster(text, width, height, desired_size):
+    """Wrap at natural aspect ratio and supersample anti-aliased letterforms."""
+    text = ''.join(ch for ch in text[:200] if ch.isprintable()).strip()
+    if not text or width < 2 or height < 2:
         return None
-    resampling = getattr(Image, "Resampling", Image).NEAREST
-    return np.asarray(base.resize((width, height), resampling)) > 80
+    scale = 3
+    limit = width * scale
+    # Discrete sizes cache efficiently even when the display runs at 120 FPS.
+    for size in range(max(4, desired_size), 3, -1):
+        try:
+            font = _flying_font(size * scale)
+            def bbox(s):
+                if hasattr(font, 'getbbox'):
+                    return font.getbbox(s)
+                w, h = font.getsize(s)  # older Pillow
+                return (0, 0, w, h)
+            def measure(s):
+                box = bbox(s)
+                return box[2] - min(0, box[0])
+            lines, line = [], ''
+            for word in text.split():
+                candidate = (line + ' ' + word).strip()
+                if measure(candidate) <= limit:
+                    line = candidate
+                else:
+                    if line:
+                        lines.append(line)
+                        line = ''
+                    # Long words or unspaced scripts still wrap safely.
+                    for ch in word:
+                        if line and measure(line + ch) > limit:
+                            lines.append(line)
+                            line = ch
+                        else:
+                            line += ch
+            if line:
+                lines.append(line)
+            if not lines:
+                return None
+            boxes = [bbox(line) for line in lines]
+            line_height = max(1, max(b[3] - min(0, b[1]) for b in boxes))
+            spacing = max(1, scale)
+            total_height = len(lines) * line_height + (len(lines) - 1) * spacing
+            if total_height > height * scale or any(measure(line) > limit for line in lines):
+                continue
+            image = Image.new('L', (limit, total_height), 0)
+            draw = ImageDraw.Draw(image)
+            for n, (line, box) in enumerate(zip(lines, boxes)):
+                left = max(0, (limit - measure(line)) // 2 - min(0, box[0]))
+                draw.text((left, n * (line_height + spacing)), line, font=font, fill=255)
+            bounds = image.getbbox()
+            if not bounds:
+                return None
+            image = image.crop(bounds)
+            resampling = getattr(Image, 'Resampling', Image).LANCZOS
+            out_width = max(1, min(width, round(image.width / scale)))
+            out_height = max(1, min(height, round(image.height / scale)))
+            return np.asarray(image.resize((out_width, out_height), resampling), dtype=np.uint8)
+        except (OSError, ValueError, UnicodeError):
+            return None
+    return None
 
 
-def render_flying_lyrics(watcher, cols, rows, accent):
+def render_flying_lyrics(watcher, cols, rows, accent, native_graphics=False):
     """Perspective-like lyric approach using the song clock, not wall time."""
     cols, rows = max(1, int(cols)), max(1, int(rows))
     # Keep the last terminal column unused to avoid accidental line wrapping.
@@ -3390,59 +3541,159 @@ def render_flying_lyrics(watcher, cols, rows, accent):
     index = bisect.bisect_right(times, pos) - 1
     height = rows * 2
 
-    def draw_word(text, depth, center_y, value):
-        base = _flying_text_mask(text)
-        if base is None:
-            return
-        bw, bh = base.size
-        # Scale relative to the size that fits this line. Even long lyrics
-        # therefore grow visibly instead of being full-width from frame one.
-        max_scale = min(6.0, width / max(1, bw), max(1, height - 2) / max(1, bh))
-        scale = max_scale * depth
-        w = max(1, min(width, round(bw * scale)))
-        h = max(1, min(height, round(bh * scale)))
-        mask = _flying_scaled_mask(text, w, h)
-        if mask is None:
-            return
-        x = max(0, (width - w) // 2)
-        y = max(0, min(height - h, int(center_y - h / 2)))
-        area = canvas[y:y + h, x:x + w]
-        area[mask] = np.maximum(area[mask], value)
-
-    # The upcoming line recedes near the vanishing point. The current line
-    # advances and grows until the next timestamp takes its place.
     next_index = index + 1
-    if 0 <= next_index < min(len(times), len(texts)):
-        if index < 0:
-            approach = max(0.0, min(1.0, 1.0 - (times[next_index] - pos) / 5.0))
-        else:
-            duration = max(0.2, times[next_index] - times[index])
-            approach = max(0.0, min(1.0, (pos - times[index]) / duration))
-        draw_word(texts[next_index], .18 + .16 * approach,
-                  height * (.20 + .08 * approach), 1)
-    if 0 <= index < min(len(times), len(texts)):
-        end = times[index + 1] if index + 1 < len(times) else times[index] + 5.0
-        duration = max(.2, end - times[index])
-        progress = max(0.0, min(1.0, (pos - times[index]) / duration))
-        draw_word(texts[index], .35 + .65 * progress,
-                  height * (.40 + .24 * progress), 2)
+    current = texts[index] if 0 <= index < len(texts) else ''
+    upcoming = texts[next_index] if 0 <= next_index < min(len(times), len(texts)) else ''
+    # Keep a crisp terminal-font preview, including upcoming words, at every
+    # scale. This also gives tiny terminals a legible fallback.
+    preview_rows = min(2, rows) if rows >= 4 else 0
+    previews = []
+    for label, text in (("NOW  ", current), ("NEXT ", upcoming))[:preview_rows]:
+        clean = ''.join(ch for ch in text if ch.isprintable())
+        shown = fit(label + clean, max(1, width - 2)) if clean else ''
+        pad = max(0, (width - text_width(shown)) // 2)
+        previews.append(' ' * pad + _fg(tuple(int(c) for c in accent)) + shown + '\x1b[0m\x1b[K')
 
-    # Half-blocks combine two vertical pixels per terminal row. Quantized
-    # colors keep output short and leave the user's terminal background alone.
-    color = tuple(int(c) for c in accent)
-    shades = {1: _fg(_mix((0, 0, 0), color, .45)), 2: _fg(color, True)}
+    # The current line grows and moves down with the playback clock. Render
+    # at each size from scalable outlines rather than stretching a bitmap.
+    if not native_graphics and current.strip() and 0 <= index < len(times):
+        end = times[index + 1] if index + 1 < len(times) else times[index] + 5.0
+        progress = max(0.0, min(1.0, (pos - times[index]) / max(.2, end - times[index])))
+        available_height = max(1, height - preview_rows * 2)
+        min_size = max(5, int(available_height * .22))
+        max_size = max(min_size, int(available_height * .82))
+        size = round(min_size + (max_size - min_size) * progress)
+        mask = _flying_raster(current, width, max(1, available_height - 2), size)
+        if mask is not None:
+            h, w = mask.shape
+            x = max(0, (width - w) // 2)
+            top = preview_rows * 2
+            center = top + available_height * (.42 + .16 * progress)
+            y = max(top, min(height - h, round(center - h / 2)))
+            canvas[y:y + h, x:x + w] = mask
+
+    # Two anti-aliased pixels per terminal cell. Quantize to four intensities
+    # and use independent foreground/background colors for upper/lower halves.
+    color = tuple(max(0, min(255, int(c))) for c in accent)
+    colors = [tuple(round(c * n / 4) for c in color) for n in range(5)]
+    pixels = np.minimum(4, (canvas.astype(np.uint16) + 31) // 64).astype(np.uint8)
     result = []
     for row in range(rows):
+        if row < preview_rows:
+            result.append(previews[row])
+            continue
+        top, bottom = pixels[2 * row], pixels[2 * row + 1]
+        nonzero = np.flatnonzero(top | bottom)
+        if not len(nonzero):
+            result.append('\x1b[K')
+            continue
         parts, last_style = [], None
-        for upper, lower in zip(canvas[2 * row], canvas[2 * row + 1]):
-            value = int(max(upper, lower))
-            style = shades.get(value)
-            if style and style != last_style:
+        for upper, lower in zip(top[:nonzero[-1] + 1], bottom[:nonzero[-1] + 1]):
+            upper, lower = int(upper), int(lower)
+            if not upper and not lower:
+                style, char = '\x1b[0m', ' '
+            elif not upper or not lower or upper == lower:
+                shade = colors[max(upper, lower)]
+                style = _fg(shade) + '\x1b[49m'
+                char = '█' if upper == lower else '▀' if upper else '▄'
+            else:
+                fg, bg = colors[upper], colors[lower]
+                style = _fg(fg) + f'\x1b[48;2;{bg[0]};{bg[1]};{bg[2]}m'
+                char = '▀'
+            if style != last_style:
                 parts.append(style)
                 last_style = style
-            parts.append("█" if upper and lower else "▀" if upper else "▄" if lower else " ")
-        result.append("".join(parts).rstrip() + "\x1b[0m\x1b[K")
+            parts.append(char)
+        result.append(''.join(parts) + '\x1b[0m\x1b[K')
     return result
+
+
+class FlyingLyricGraphics:
+    """Optional smooth, transparent Kitty rendering; no external files or kitten process."""
+    def __init__(self, enabled=None):
+        self.enabled = kitty_available() if enabled is None else enabled
+        self.image_id = (os.getpid() % 1000000) * 10 + 130
+        self.placement_id = self.image_id + 1
+        self.visible = False
+        self.last_update = 0.0
+        self.last_key = None
+        self.position = None
+
+    def clear(self):
+        if self.enabled and self.visible:
+            DecorationRenderer._send(f"a=d,d=I,i={self.image_id},q=2")
+        self.visible, self.last_key, self.position = False, None, None
+        self.last_update = 0.0
+
+    def draw(self, watcher, cols, rows, header_rows, accent):
+        if not self.enabled:
+            return
+        state, times, texts = watcher.data
+        if (rows < 5 or cols < 5 or state != 'ok' or not times or not texts or
+                watcher.lyric_track != watcher.track or watcher.lyric_player != watcher.player):
+            self.clear()
+            return
+        pos = max(0.0, watcher.position() + SETTINGS['lyrics_offset'])
+        index = bisect.bisect_right(times, pos) - 1
+        if index < 0 or index >= len(texts) or not texts[index].strip():
+            self.clear()
+            return
+        end = times[index + 1] if index + 1 < len(times) else times[index] + 5.0
+        progress = max(0.0, min(1.0, (pos - times[index]) / max(.2, end - times[index])))
+        # A modest image update rate avoids PNG encoding and graphics traffic
+        # at 120 FPS. Normal text, controls and the audio UI still run at FPS.
+        phase = round(progress * 32)
+        color = tuple(max(0, min(255, int(c))) for c in accent)
+        color = tuple(round(c / 16) * 16 if c < 248 else 255 for c in color)
+        text = texts[index]
+        key = (id(watcher.data), index, phase, cols, rows, header_rows, color)
+        now = time.monotonic()
+        must_update = (self.last_key is None or key[:2] != self.last_key[:2] or
+                       key[3:6] != self.last_key[3:6])
+        if key != self.last_key and (must_update or now - self.last_update >= 1 / 15):
+            try:
+                cell_cols, cell_rows = max(1, cols - 1), max(1, rows - 2)
+                # Use a bounded pixel buffer with the usual terminal 1:2 cell
+                # ratio. Kitty scales it to the exact placement rectangle.
+                pixel_scale = min(9.0, 1152 / cell_cols, 576 / (2 * cell_rows))
+                w = max(1, round(cell_cols * pixel_scale))
+                h = max(1, round(cell_rows * 2 * pixel_scale))
+                desired = round(max(20, min(80, h * (.18 + .35 * progress))))
+                mask = _flying_raster(text, w, max(2, h - 8), desired)
+                if mask is None:
+                    self.clear()
+                    self.enabled = False
+                    return
+                canvas = Image.new('RGBA', (w, h), (0, 0, 0, 0))
+                pixels = Image.fromarray(mask)
+                x = max(0, (w - pixels.width) // 2)
+                center = h * (.42 + .16 * progress)
+                y = max(0, min(h - pixels.height, round(center - pixels.height / 2)))
+                ink = Image.new('RGBA', pixels.size, color + (255,))
+                canvas.paste(ink, (x, y), pixels)
+                buf = io.BytesIO()
+                canvas.save(buf, format='PNG', compress_level=1)
+                encoded = base64.b64encode(buf.getvalue()).decode('ascii')
+                self.clear()
+                for off in range(0, len(encoded), 4096):
+                    chunk = encoded[off:off + 4096]
+                    more = int(off + 4096 < len(encoded))
+                    control = f'a=t,f=100,t=d,i={self.image_id},q=2,m={more}' if off == 0 else f'm={more},q=2'
+                    DecorationRenderer._send(control, chunk)
+                self.visible = True
+                self.last_key = key
+                self.last_update = now
+                self.position = (header_rows + 3, cell_cols, cell_rows)
+            except Exception:
+                # Fall back to block rendering on subsequent frames.
+                self.clear()
+                self.enabled = False
+                return
+        if self.visible and self.position:
+            row, width, height = self.position
+            sys.stdout.write(f'\x1b7\x1b[{row};1H')
+            DecorationRenderer._send(f'a=p,i={self.image_id},p={self.placement_id},c={width},r={height},z=-1,q=2,C=1')
+            sys.stdout.write('\x1b8')
 
 
 def render(vals, colors, rows, pulse, status="", extra=None, header=None, flying=None):
@@ -3605,6 +3856,7 @@ def main():
 
     load_settings()
     decoration_renderer = DecorationRenderer()
+    flying_graphics = FlyingLyricGraphics(enabled=decoration_renderer.enabled)
     original_opacity = kitty_configured_opacity()
     in_kitty = kitty_available()
 
@@ -3725,6 +3977,7 @@ def main():
                     continue
                 if key in ("s", "S"):
                     seekbar.cancel(lyrics)
+                    flying_graphics.clear()
                     settings_menu(update_checker, update_ui_state, decoration_renderer, watcher,
                                   accent=accent, audio_dsp=audio_dsp)
                     # DSP may have been toggled in Settings: re-tap the correct
@@ -3832,7 +4085,8 @@ def main():
             flying = None
             if SETTINGS.get("flying_lyrics"):
                 try:
-                    flying = render_flying_lyrics(lyrics, cols, rows, accent)
+                    flying = render_flying_lyrics(lyrics, cols, rows, accent,
+                                                   native_graphics=flying_graphics.enabled)
                 except Exception:
                     # Cosmetic rendering must not stop audio or the main UI.
                     flying = ["\x1b[K"] * rows
@@ -3856,6 +4110,10 @@ def main():
                     lyric_blocked.append((row, row + 2, col, col + width - 1))
 
             sys.stdout.write(frame)
+            if SETTINGS.get("flying_lyrics"):
+                flying_graphics.draw(lyrics, cols, rows, len(header) if header else 0, accent)
+            else:
+                flying_graphics.clear()
             decoration_renderer.draw(cols, lines)
             sys.stdout.flush()
 
@@ -3879,6 +4137,7 @@ def main():
         except Exception:
             pass
         save_settings()
+        flying_graphics.clear()
         decoration_renderer.clear()
         if in_kitty:
             restore_kitty_opacity(original_opacity)
