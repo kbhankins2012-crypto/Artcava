@@ -16,6 +16,7 @@ Keys  : S = settings   Q = quit   L = lyrics on/off   T = song title on/off
         Mouse drag = move decorations (configure slots in Settings)
         Water reflection = Settings > Reflection (Bars visualization)
         Click or drag the progress bar = jump to any point in the song
+        Click a visible synced lyric line = jump to that line
         Lyric animation and lyric font = Settings
         Audio DSP = Settings > Audio (master volume, bass, mid, treble, 5-band EQ).
                     All audio controls live only in Settings; the main
@@ -2623,6 +2624,8 @@ class LyricsWatcher(threading.Thread):
     def __init__(self):
         super().__init__(daemon=True)
         self.data = ("idle", [], [])
+        self.lyric_track = None       # track identity associated with displayed lyrics
+        self.lyric_player = None
         self.key = None
         self.track = None
         self.playing = False
@@ -2640,26 +2643,36 @@ class LyricsWatcher(threading.Thread):
             return self.anchor_pos + (time.monotonic() - self.anchor_t)
         return self.anchor_pos
 
-    def seek(self, seconds):
-        """Jump to `seconds` in the current song; playerctl runs in the background."""
+    def seek(self, seconds, resume=False, precise=False):
+        """Seek the current player asynchronously; lyric clicks may resume playback."""
         track = self.track
         length = float(track[3] or 0.0) if track else 0.0
         if length > 0:
-            seconds = min(seconds, max(0.0, length - 1.0))      # don't skip past the end
+            # Preserve the progress bar's existing end guard, while allowing
+            # a lyric near the end of a song to be reached more precisely.
+            seconds = min(seconds, max(0.0, length - (0.01 if precise else 1.0)))
         seconds = max(0.0, seconds)
         now = time.monotonic()
         self.anchor_pos, self.anchor_t = seconds, now           # show the jump immediately
         self.hold_until = now + 1.2                             # ignore a stale position while the player catches up
-        command = ["playerctl"]
-        if self.player:
-            command.append(f"--player={self.player}")
-        command += ["position", f"{seconds:.2f}"]
+        player = self.player
+        prefix = ["playerctl"]
+        if player:
+            prefix.append(f"--player={player}")
+        command = prefix + ["position", f"{seconds:.2f}"]
 
         def run():
+            # Do not send a queued seek to a different track or player.
+            if self.track != track or self.player != player:
+                return
             try:
                 result = subprocess.run(command, stdout=subprocess.DEVNULL,
                                         stderr=subprocess.DEVNULL, timeout=3)
                 failed = result.returncode != 0
+                if not failed and resume and self.track == track and self.player == player:
+                    result = subprocess.run(prefix + ["play"], stdout=subprocess.DEVNULL,
+                                            stderr=subprocess.DEVNULL, timeout=3)
+                    failed = result.returncode != 0
             except (OSError, subprocess.TimeoutExpired):
                 failed = True
             if failed:
@@ -2755,6 +2768,8 @@ class LyricsWatcher(threading.Thread):
             text = load_lyrics(artist, title, album, length)
             parsed = parse_lrc(text) if text else []
             if parsed:
+                self.lyric_track = self.track
+                self.lyric_player = self.player
                 self.data = ("ok", [t for t, _ in parsed], [l for _, l in parsed])
             else:
                 self.data = ("none", [], [])
@@ -2957,7 +2972,7 @@ def _fg(color, bold=False):
     return f"\x1b[{'1;' if bold else ''}38;2;{color[0]};{color[1]};{color[2]}m"
 
 
-def lyric_block(watcher, cols, accent, pulse=0.0):
+def lyric_block(watcher, cols, accent, pulse=0.0, hitboxes=None):
     """LYRIC_ROWS terminal lines: a spacer, then the previous, current and next lyric.
 
     Looks are controlled by SETTINGS["lyric_animation"] and SETTINGS["lyric_font"]. All of the
@@ -2965,7 +2980,8 @@ def lyric_block(watcher, cols, accent, pulse=0.0):
     you seek, and with animation Off and font Normal the plain layout is unchanged.
     `pulse` (0..1, from the beat detector) makes the Lively mode glow on the beat.
     """
-    state, times, lines = watcher.data
+    data = watcher.data
+    state, times, lines = data
     mode = SETTINGS["lyric_animation"]
     font = SETTINGS["lyric_font"]
     attr = {"Bold": "\x1b[1m", "Italic": "\x1b[3m"}.get(font, "")     # the terminal's own bold / italic
@@ -3004,7 +3020,25 @@ def lyric_block(watcher, cols, accent, pulse=0.0):
         if is_note:
             cur = "♪"
 
+        # Capture the exact text positions for the frame being displayed.
+        # A snapshot prevents a fast track/lyric change from seeking old text.
+        def add_hits(shift):
+            if hitboxes is None or not getattr(watcher, "track", None) or not getattr(watcher, "player", None):
+                return
+            if (getattr(watcher, "lyric_track", None) != watcher.track or
+                    getattr(watcher, "lyric_player", None) != watcher.player):
+                return
+            for row, index, text, move in ((1, i - 1, prev, 0), (2, i, cur, shift), (3, i + 1, nxt, 0)):
+                if not (0 <= index < len(times)) or not lines[index].strip() or not text:
+                    continue
+                shown, pad = place(text, move)
+                width = text_width(shown)
+                if width:
+                    hitboxes.append((row, pad + 1, pad + width, times[index],
+                                     data, watcher.track, watcher.player))
+
         if mode == "Off":
+            add_hits(0)
             return ["\x1b[K", plain(prev, _LYRIC_DIM), plain(cur, accent, True), plain(nxt, _LYRIC_DIM)]
 
         age = pos - times[i] if i >= 0 else 1e9                      # seconds since this line began
@@ -3016,6 +3050,7 @@ def lyric_block(watcher, cols, accent, pulse=0.0):
             color = _mix(accent, _WHITE, min(1.0, max(0.0, pulse)) * 0.35)   # glow on the beat
             color = tuple(min(255, int(c * breath)) for c in color)          # slow shimmer
         shift = int(round((1.0 - ease) * LYRIC_SLIDE_COLUMNS)) if mode in ("Slide", "Lively") else 0
+        add_hits(shift)
 
         prev_color = _mix(accent, _LYRIC_DIM, ease)                  # the old line fades down...
         cur_color = _mix(_LYRIC_DIM, color, ease)                    # ...the new one lights up...
@@ -3029,6 +3064,31 @@ def lyric_block(watcher, cols, accent, pulse=0.0):
 
     msg = {"loading": "Searching for lyrics…", "none": "No synced lyrics found"}.get(state, "")
     return ["\x1b[K", "\x1b[K", plain(msg, _LYRIC_DIM), "\x1b[K"]
+
+
+def lyric_click(key, watcher, hitboxes, screen_size, current_size, blocked=()):
+    """Seek the displayed lyric under a left click, not stale or obscured text."""
+    match = re.fullmatch(r"\x1b\[<(\d+);(\d+);(\d+)([mM])", key)
+    if not match or match.group(1) != "0" or match.group(4) != "M":
+        return False
+    x, y = int(match.group(2)), int(match.group(3))
+    if not SETTINGS["lyrics"] or screen_size != current_size:
+        return False
+    if any(top <= y <= bottom and left <= x <= right
+           for top, bottom, left, right in blocked):
+        return False
+    for row, left, right, timestamp, data, track, player in hitboxes:
+        if row == y and left <= x <= right:
+            if (watcher.data is not data or watcher.track != track or watcher.player != player or
+                    watcher.lyric_track != track or watcher.lyric_player != player):
+                return False
+            # Display uses position + offset, so invert it for the seek.
+            # A few milliseconds over the timestamp avoids rounding to just
+            # before the line starts when playerctl accepts hundredths.
+            target = max(0.0, timestamp - SETTINGS["lyrics_offset"] + 0.01)
+            watcher.seek(target, resume=True, precise=True)
+            return True
+    return False
 
 
 class SeekBar:
@@ -3122,7 +3182,10 @@ def render_bars(vals, colors, rows, pulse):
             if prefixes[i] != last:
                 parts.append(prefixes[i])
                 last = prefixes[i]
-            parts.append(BLOCKS[e] * SETTINGS["bar_width"] + gap)
+            # The analyzer's bar count allows gaps only BETWEEN bars. A
+            # trailing gap can exceed the terminal width, wrap each row,
+            # and put the lyric click targets on the wrong screen rows.
+            parts.append(BLOCKS[e] * SETTINGS["bar_width"] + (gap if i + 1 < len(heights) else ""))
         lines.append("".join(parts) + "\x1b[0m\x1b[K")
     return lines
 
@@ -3146,10 +3209,11 @@ def render_mirror(vals, colors, rows, pulse):
         parts = []
         for i, value in enumerate(vals):
             height = int(np.ceil(float(np.clip(value, 0.0, 1.0)) * max_extent))
+            separator = gap if i + 1 < len(vals) else ""
             if distance < height:
-                parts.append(prefixes[i] + "█" * width + "\x1b[0m" + gap)
+                parts.append(prefixes[i] + "█" * width + "\x1b[0m" + separator)
             else:
-                parts.append(" " * width + gap)
+                parts.append(" " * width + separator)
         output.append("".join(parts) + "\x1b[K")
 
     return output
@@ -3434,6 +3498,9 @@ def main():
     update_checker.start()
     update_ui_state = {"dismissed": False}
     seekbar = SeekBar()
+    lyric_hits = []
+    lyric_hit_size = None
+    lyric_blocked = []
 
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     debug = "--debug" in sys.argv
@@ -3515,6 +3582,10 @@ def main():
                 if seekbar.mouse(key, cols, lyrics, SETTINGS["show_title"] and lines >= 12):
                     continue
 
+                if not seekbar.dragging and lyric_click(key, lyrics, lyric_hits, lyric_hit_size,
+                                                        (cols, lines), lyric_blocked):
+                    continue
+
                 action = mouse_action(key, cols)
                 if action:
                     player_control(action)
@@ -3589,7 +3660,7 @@ def main():
             seekbar.tick(lyrics)
             if lyrics.seek_failed:
                 lyrics.seek_failed = False
-                seekbar.message = "This player doesn't support seeking."
+                seekbar.message = "Could not seek or start playback in this player."
             if seekbar.message:
                 action_message = seekbar.message
                 action_message_until = time.monotonic() + 4.0
@@ -3626,7 +3697,13 @@ def main():
             mid = current[len(current) // 2]
             accent = mid + (255 - mid) * 0.35
             header = header_block(lyrics, cols, accent) if show_title else None
-            extra = lyric_block(lyrics, cols, accent, analyzer.pulse) if show_lyrics else None
+            relative_hits = []
+            extra = lyric_block(lyrics, cols, accent, analyzer.pulse, relative_hits) if show_lyrics else None
+            lyric_start = (len(header) if header else 0) + rows + 1
+            lyric_hits = [(lyric_start + row, left, right, timestamp, data, track, player)
+                          for row, left, right, timestamp, data, track, player in relative_hits]
+            lyric_hit_size = (cols, lines)
+            lyric_blocked = []
 
             frame = render(
                 vals, current, rows, analyzer.pulse,
@@ -3637,9 +3714,15 @@ def main():
             if action_message and time.monotonic() < action_message_until:
                 # A short-lived feedback line appears near the bottom after a click.
                 feedback = fit(action_message, max(1, cols - 2))
-                frame += f"\x1b[{max(1, lines - 1)};2H\x1b[38;2;170;210;255m{feedback}\x1b[0m"
+                feedback_row = max(1, lines - 1)
+                frame += f"\x1b[{feedback_row};2H\x1b[38;2;170;210;255m{feedback}\x1b[0m"
+                lyric_blocked.append((feedback_row, feedback_row, 2, 1 + text_width(feedback)))
             elif update_checker.snapshot()[1] and not update_ui_state["dismissed"]:
                 frame += update_notice_overlay(cols, lines)
+                layout = update_notice_layout(cols, lines)
+                if layout:
+                    row, col, width = layout[:3]
+                    lyric_blocked.append((row, row + 2, col, col + width - 1))
 
             sys.stdout.write(frame)
             decoration_renderer.draw(cols, lines)
