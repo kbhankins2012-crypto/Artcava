@@ -25,10 +25,12 @@ jobs:
             exit 1
           fi
           echo "dir=$(dirname "$f")" >> "$GITHUB_OUTPUT"
-      - name: Build debug APK
+           - name: Build debug APK
         working-directory: ${{ steps.find.outputs.dir }}
-        run: gradle assembleDebug
-      - uses: actions/upload-artifact@v4
-        with:
-          name: artcava-debug-apk
-          path: "**/app-debug.apk"
+        run: |
+          for i in 1 2 3; do
+            gradle assembleDebug && exit 0
+            echo "Attempt $i failed, retrying in 60s"
+            sleep 60
+          done
+          exit 1
